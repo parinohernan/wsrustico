@@ -1,0 +1,37 @@
+# wsrustico
+
+A small Linux desktop WhatsApp chat prototype built with [Slint](https://slint.dev/)
+and the [whatsapp-rust SDK](https://github.com/oxidezap/whatsapp-rust). This is an
+app-only repository: the protocol implementation remains upstream, pinned as a
+Git dependency in `Cargo.toml` and `Cargo.lock`.
+
+## Run
+
+Install Rust 1.95 or newer, use an X11 or Wayland desktop with system fonts, then:
+
+```sh
+cargo run --locked
+```
+
+Scan the QR code using **WhatsApp → Linked devices**. Select an observed chat
+to read text received while the app is running. To reply, type a message and
+click **Send**. Close the window to shut down the session.
+
+The app creates `whatsapp-desktop-session/session.db` relative to the working
+directory. It contains account credentials: keep it private and never commit,
+share, or upload it. The directory is restricted to the current user on Unix.
+
+## Scope and limitations
+
+- History sync lists conversation identifiers, not previous message bubbles.
+  After a restart, the list can be empty until events arrive; messages and
+  drafts are not persisted in the UI.
+- Only text is displayed. Replies are supported for observed person and group
+  chats; a successful send API response does not confirm remote delivery.
+- The in-memory view holds at most 5,000 chats, 100 messages per chat, and 2,048
+  characters per text. The bounded event queue may drop events under load.
+  This is not a complete inbox.
+
+The app source originated in the upstream `examples/desktop` prototype and
+uses the upstream MIT-licensed SDK. Review Slint's licensing requirements
+before distributing a binary; no distribution approval is implied here.
