@@ -61,11 +61,16 @@ impl Labels {
     }
 
     /// Priority: learned name, then phone number, then a readable placeholder.
+    /// A named chat keeps its number visible in parentheses when one is known.
     pub fn label(&self, jid: &str) -> String {
+        let phone = self.phone(jid);
         if let Some(name) = self.name(jid) {
-            return name.to_owned();
+            return match phone {
+                Some(phone) => format!("{name} ({phone})"),
+                None => name.to_owned(),
+            };
         }
-        if let Some(phone) = self.phone(jid) {
+        if let Some(phone) = phone {
             return phone.to_owned();
         }
         placeholder(jid)
@@ -215,9 +220,12 @@ mod tests {
             labels.insert([("111@lid".to_owned(), "  Ana\t".to_owned())]),
             1
         );
-        assert_eq!(labels.label("111@lid"), "Ana");
+        assert_eq!(labels.label("111@lid"), "Ana (5491100000000)");
         assert_eq!(labels.insert([("111@lid".to_owned(), "Ana".to_owned())]), 0);
-        assert_eq!(labels.label("111@lid"), "Ana");
+        assert_eq!(labels.label("111@lid"), "Ana (5491100000000)");
+        // A name on a chat without a phone number stays bare.
+        labels.insert([("a@g.us".to_owned(), "Familia".to_owned())]);
+        assert_eq!(labels.label("a@g.us"), "Familia");
     }
 
     #[test]
