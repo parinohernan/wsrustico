@@ -19,7 +19,7 @@ use application::chat_state::ChatEntry;
 use application::service::{ChatService, Service, UiEvent};
 
 slint::slint! {
-    import { VerticalBox, HorizontalBox, ListView, Button } from "std-widgets.slint";
+    import { VerticalBox, HorizontalBox, ListView, Button, LineEdit } from "std-widgets.slint";
 
     export struct ChatMessage { body: string, outgoing: bool }
 
@@ -56,10 +56,13 @@ slint::slint! {
             }
             HorizontalBox {
                 spacing: 12px;
+                vertical-stretch: 1;
                 VerticalBox {
                     width: 200px;
+                    vertical-stretch: 1;
                     Text { text: "Chats"; color: #c9d6dc; }
                     ListView {
+                        preferred-height: 0px;
                         vertical-scrollbar-policy: always-on;
                         mouse-drag-pan-enabled: true;
                         for chat in chats : Rectangle {
@@ -85,6 +88,7 @@ slint::slint! {
                     }
                 }
                 VerticalBox {
+                    vertical-stretch: 1;
                     Text {
                         text: selected-chat == "" ? "Select a chat" : selected-chat;
                         color: #f1f5f7;
@@ -101,6 +105,7 @@ slint::slint! {
                         wrap: word-wrap;
                     }
                     ListView {
+                        preferred-height: 0px;
                         for message in messages : Rectangle {
                             height: bubble.preferred-height + 16px;
                             background: #111b21;
@@ -124,10 +129,10 @@ slint::slint! {
                     }
                     HorizontalBox {
                         spacing: 8px;
-                        TextInput {
+                        LineEdit {
                             text <=> draft;
                             enabled: selected-chat != "" && connected && !send-pending;
-                            color: #f1f5f7;
+                            horizontal-stretch: 1;
                         }
                         Button {
                             text: send-pending ? "Sending…" : "Send";
