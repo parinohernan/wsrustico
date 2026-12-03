@@ -8,8 +8,9 @@ publish = false
 
 [dependencies]
 anyhow = { version = "1.0", default-features = false, features = ["std"] }
+diesel = { version = "2.4.0", default-features = false, features = ["sqlite"] }
 qrcode = { version = "0.14", default-features = false }
-slint = { version = "=1.14.1", default-features = false, features = ["std", "backend-winit-x11", "backend-winit-wayland", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
+slint = { version = "=1.15.1", default-features = false, features = ["std", "backend-winit-x11", "backend-winit-wayland", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time"] }
 wacore = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "c03cb783aba8938f64e0246e63c5c6873d0ed9ed" }
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "c03cb783aba8938f64e0246e63c5c6873d0ed9ed" }
