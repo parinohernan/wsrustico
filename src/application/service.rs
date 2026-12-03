@@ -121,6 +121,22 @@ impl ChatService {
         self.label_generation.load(Ordering::Relaxed)
     }
 
+    pub fn known_jids(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("chat state poisoned")
+            .chats()
+            .to_vec()
+    }
+
+    pub fn needs_name(&self, jid: &str) -> bool {
+        self.labels
+            .lock()
+            .expect("chat labels poisoned")
+            .name(jid)
+            .is_none()
+    }
+
     /// Merge known chats into the projection, then write the combined list.
     pub fn seed(&self, chats: impl IntoIterator<Item = String>) {
         let mut state = self.state.lock().expect("chat state poisoned");
@@ -279,6 +295,74 @@ fn qr_pixels(code: &str) -> Result<(Vec<u8>, u32)> {
     Ok((pixels, size as u32))
 }
 
+/// Fill in names only the server knows: group subjects and channel names.
+///
+/// History sync and live traffic already cover whatever the phone had, so this
+/// asks only for what is still missing and caches it in the names file, which
+/// makes a reconnect cheap. Groups are fetched in small concurrent batches so a
+/// large chat list does not become one burst of requests.
+async fn enrich_names(client: Arc<Client>, chats: ChatService, tx: SyncSender<UiEvent>) {
+    let known = chats.known_jids();
+    let mut found: Vec<(String, String)> = Vec::new();
+
+    let channel_jids: Vec<String> = known
+        .iter()
+        .filter(|jid| jid.ends_with("@newsletter") && chats.needs_name(jid))
+        .cloned()
+        .collect();
+    if !channel_jids.is_empty() {
+        match client.newsletter().list_subscribed().await {
+            Ok(list) => found.extend(
+                list.into_iter()
+                    .filter(|meta| channel_jids.contains(&meta.jid.to_string()))
+                    .map(|meta| (meta.jid.to_string(), meta.name)),
+            ),
+            Err(err) => {
+                let _ = tx.try_send(UiEvent::Status(format!("Channel names unavailable: {err}")));
+            }
+        }
+    }
+
+    let group_jids: Vec<String> = known
+        .iter()
+        .filter(|jid| jid.ends_with("@g.us") && chats.needs_name(jid))
+        .cloned()
+        .collect();
+    let mut failures = 0usize;
+    for chunk in group_jids.chunks(5) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for jid in chunk {
+            let client = client.clone();
+            let jid = jid.clone();
+            tasks.spawn(async move {
+                let parsed: Jid = jid.parse().ok()?;
+                client.groups().fetch_metadata(&parsed).await.ok()
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(Some(meta)) => {
+                    if let Some(subject) = meta.subject {
+                        found.push((meta.id.to_string(), subject));
+                    }
+                }
+                _ => failures += 1,
+            }
+        }
+    }
+
+    let resolved = chats.learn_names(found);
+    if resolved > 0 {
+        let _ = tx.try_send(UiEvent::Status(format!(
+            "Loaded names for {resolved} chats."
+        )));
+    } else if failures > 0 {
+        let _ = tx.try_send(UiEvent::Status(
+            "Some group names could not be loaded; phone numbers are shown.".into(),
+        ));
+    }
+}
+
 async fn run_session(
     tx: SyncSender<UiEvent>,
     stop: tokio::sync::oneshot::Receiver<()>,
@@ -295,8 +379,10 @@ async fn run_session(
     let history_tx = tx.clone();
     let message_tx = tx.clone();
     let connected_tx = tx.clone();
+    let names_tx = tx.clone();
     let history_chats = chats.clone();
     let message_chats = chats.clone();
+    let names_chats = chats.clone();
     let (client_tx, client_rx) = tokio::sync::watch::channel(None::<std::sync::Arc<Client>>);
     let bot = Bot::builder()
         .with_backend(store)
@@ -317,9 +403,12 @@ async fn run_session(
         .on_connected(move |client| {
             let tx = connected_tx.clone();
             let client_tx = client_tx.clone();
+            let names_tx = names_tx.clone();
+            let names_chats = names_chats.clone();
             async move {
-                client_tx.send_replace(Some(client));
+                client_tx.send_replace(Some(client.clone()));
                 let _ = tx.try_send(UiEvent::Connected);
+                tokio::task::spawn(enrich_names(client, names_chats, names_tx));
             }
         })
         .on_event_for(&[EventKind::HistorySync], move |event, _client| {
