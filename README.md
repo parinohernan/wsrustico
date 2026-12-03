@@ -20,12 +20,21 @@ click **Send**. Close the window to shut down the session.
 The app creates `whatsapp-desktop-session/session.db` relative to the working
 directory. It contains account credentials: keep it private and never commit,
 share, or upload it. The directory is restricted to the current user on Unix.
+Only one app process can own this session at a time. A second launch fails with
+"session already owned by another process"; close the first app and retry.
+The private `owner.lock` file may remain after exit and does not need deletion.
+
+The sidebar list of chat identifiers is saved to
+`whatsapp-desktop-session/chats.txt` and restored on startup, because the SDK
+delivers history sync only once per linked device. When that file is missing,
+the list is rebuilt once from the SDK's local message store; those entries
+expire with the stored message secrets, so the list is a snapshot rather than a
+permanent inbox.
 
 ## Scope and limitations
 
 - History sync lists conversation identifiers, not previous message bubbles.
-  After a restart, the list can be empty until events arrive; messages and
-  drafts are not persisted in the UI.
+  Message bodies and drafts are not persisted in the UI.
 - Only text is displayed. Replies are supported for observed person and group
   chats; a successful send API response does not confirm remote delivery.
 - The in-memory view holds at most 5,000 chats, 100 messages per chat, and 2,048
