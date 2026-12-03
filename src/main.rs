@@ -12,6 +12,7 @@ use slint::{
 mod application {
     pub mod chat_state;
     pub mod chat_store;
+    pub mod labels;
     pub mod service;
     pub mod session_owner;
 }
@@ -22,6 +23,7 @@ slint::slint! {
     import { VerticalBox, HorizontalBox, ListView, Button, LineEdit } from "std-widgets.slint";
 
     export struct ChatMessage { body: string, outgoing: bool }
+    export struct ChatRow { jid: string, label: string }
 
     export component DesktopWindow inherits Window {
         title: "wsrustico";
@@ -31,9 +33,10 @@ slint::slint! {
         default-font-size: 14px;
         in-out property <string> status: "Opening session…";
         in-out property <image> pairing-qr;
-        in-out property <[string]> chats;
+        in-out property <[ChatRow]> chats;
         in-out property <[ChatMessage]> messages;
         in-out property <string> selected-chat;
+        in-out property <string> selected-label;
         in-out property <string> draft;
         in-out property <bool> send-pending;
         in-out property <bool> connected;
@@ -68,9 +71,9 @@ slint::slint! {
                         for chat in chats : Rectangle {
                             width: parent.width;
                             height: 44px;
-                            background: selected-chat == chat ? #245b50 : #202c33;
+                            background: selected-chat == chat.jid ? #245b50 : #202c33;
                             Text {
-                                text: chat;
+                                text: chat.label;
                                 color: #f1f5f7;
                                 x: 8px;
                                 width: parent.width - 16px;
@@ -82,7 +85,7 @@ slint::slint! {
                                 width: parent.width;
                                 height: parent.height;
                                 enabled: !send-pending;
-                                clicked => { select-chat(chat); }
+                                clicked => { select-chat(chat.jid); }
                             }
                         }
                     }
@@ -90,7 +93,7 @@ slint::slint! {
                 VerticalBox {
                     vertical-stretch: 1;
                     Text {
-                        text: selected-chat == "" ? "Select a chat" : selected-chat;
+                        text: selected-chat == "" ? "Select a chat" : selected-label;
                         color: #f1f5f7;
                         overflow: elide;
                     }
@@ -159,6 +162,7 @@ fn select_chat(
     rows: &VecModel<ChatMessage>,
     chat: &str,
 ) {
+    ui.set_selected_label(service.label_for(chat).into());
     match service.select(chat) {
         Ok(Some(history)) => {
             ui.set_selected_chat(chat.into());
@@ -197,14 +201,43 @@ fn request_history(
 
 fn record_chat(
     displayed: &mut HashSet<String>,
-    chats: &VecModel<slint::SharedString>,
-    chat: String,
+    chats: &VecModel<ChatRow>,
+    jid: String,
+    label: String,
 ) -> bool {
-    if displayed.insert(chat.clone()) {
-        chats.push(chat.into());
+    if displayed.insert(jid.clone()) {
+        chats.push(ChatRow {
+            jid: jid.into(),
+            label: label.into(),
+        });
         true
     } else {
         false
+    }
+}
+
+/// Rewrite the rows whose label improved since the last refresh (a push name,
+/// subject or channel name arrived). Cheap because it only runs when the
+/// service reports a new label generation.
+fn refresh_labels(ui: &DesktopWindow, service: &ChatService, chats: &VecModel<ChatRow>) {
+    for row in 0..chats.row_count() {
+        let Some(current) = chats.row_data(row) else {
+            continue;
+        };
+        let label = service.label_for(&current.jid);
+        if current.label.as_str() == label {
+            continue;
+        }
+        if ui.get_selected_chat() == current.jid {
+            ui.set_selected_label(label.clone().into());
+        }
+        chats.set_row_data(
+            row,
+            ChatRow {
+                jid: current.jid.clone(),
+                label: label.into(),
+            },
+        );
     }
 }
 
@@ -212,11 +245,12 @@ fn show_message(
     ui: &DesktopWindow,
     service: &ChatService,
     displayed: &mut HashSet<String>,
-    chats: &VecModel<slint::SharedString>,
+    chats: &VecModel<ChatRow>,
     rows: &VecModel<ChatMessage>,
     chat: String,
 ) {
-    record_chat(displayed, chats, chat.clone());
+    let label = service.label_for(&chat);
+    record_chat(displayed, chats, chat.clone(), label);
     if ui.get_selected_chat() == chat {
         select_chat(ui, service, rows, &chat);
     }
@@ -227,7 +261,7 @@ fn drain(
     rx: &Receiver<UiEvent>,
     service: &ChatService,
     displayed: &mut HashSet<String>,
-    chats: &VecModel<slint::SharedString>,
+    chats: &VecModel<ChatRow>,
     rows: &VecModel<ChatMessage>,
 ) {
     for event in rx.try_iter().take(64) {
@@ -256,7 +290,8 @@ fn drain(
                 ui.set_status("Scan with WhatsApp > Linked devices".into());
             }
             UiEvent::Chat(jid) => {
-                if record_chat(displayed, chats, jid)
+                let label = service.label_for(&jid);
+                if record_chat(displayed, chats, jid, label)
                     && ui.get_connected()
                     && ui.get_status().starts_with("Connected. Waiting")
                 {
@@ -338,6 +373,7 @@ fn main() -> Result<()> {
     let (rx, results_rx, stop_tx, worker) = service.into_parts();
     let mut displayed = HashSet::new();
     let mut next_chat_offset = 0;
+    let mut label_generation = u64::MAX;
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(30), move || {
         if let Some(ui) = weak.upgrade() {
@@ -345,14 +381,19 @@ fn main() -> Result<()> {
             // Reconcile bounded pages if the lossy UI notification queue skipped a chat.
             if let Ok(page) = chat_service.list_chats(next_chat_offset, 16) {
                 next_chat_offset += page.len();
-                for chat in page {
-                    if record_chat(&mut displayed, &chats, chat)
+                for item in page {
+                    if record_chat(&mut displayed, &chats, item.jid, item.label)
                         && ui.get_connected()
                         && ui.get_status().starts_with("Connected. Waiting")
                     {
                         ui.set_status("Connected.".into());
                     }
                 }
+            }
+            let generation = chat_service.label_generation();
+            if generation != label_generation {
+                label_generation = generation;
+                refresh_labels(&ui, &chat_service, &chats);
             }
             if let Ok(outcome) = results_rx.try_recv() {
                 ui.set_send_pending(false);

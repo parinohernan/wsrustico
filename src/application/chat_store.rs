@@ -21,9 +21,6 @@ pub fn load(path: &Path) -> Vec<String> {
 }
 
 pub fn save(path: &Path, chats: &[String]) -> Result<()> {
-    let parent = path.parent().context("chat list path has no parent")?;
-    fs::create_dir_all(parent).context("create chat list directory")?;
-    let temp = path.with_extension("tmp");
     let mut body = String::new();
     for chat in chats {
         if !chat.is_empty() {
@@ -31,6 +28,18 @@ pub fn save(path: &Path, chats: &[String]) -> Result<()> {
             body.push('\n');
         }
     }
+    write_private(path, &body)
+}
+
+/// Atomically replace `path` with `body`, readable only by the current user.
+///
+/// The session directory holds account data, so the temporary file is created
+/// with owner-only permissions before any content is written and then renamed
+/// over the destination.
+pub(crate) fn write_private(path: &Path, body: &str) -> Result<()> {
+    let parent = path.parent().context("session file path has no parent")?;
+    fs::create_dir_all(parent).context("create session file directory")?;
+    let temp = path.with_extension("tmp");
     {
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -41,12 +50,13 @@ pub fn save(path: &Path, chats: &[String]) -> Result<()> {
         }
         let mut file = options
             .open(&temp)
-            .context("open chat list temporary file")?;
+            .context("open session file temporary file")?;
         use std::io::Write;
-        file.write_all(body.as_bytes()).context("write chat list")?;
+        file.write_all(body.as_bytes())
+            .context("write session file")?;
         file.sync_all().ok();
     }
-    fs::rename(&temp, path).context("replace chat list")?;
+    fs::rename(&temp, path).context("replace session file")?;
     Ok(())
 }
 
@@ -155,7 +165,7 @@ pub fn latest_history_anchor(db_path: &Path, chat: &str) -> Result<Option<Histor
     }))
 }
 
-fn jid_user(jid: &str) -> String {
+pub(crate) fn jid_user(jid: &str) -> String {
     jid.split('@')
         .next()
         .unwrap_or_default()

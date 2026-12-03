@@ -1,12 +1,14 @@
 use anyhow::{Context, Result};
 use qrcode::{QrCode, types::Color};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use whatsapp_rust::prelude::*;
 
 use super::chat_state::{ChatEntry, ChatState, bounded_text};
 use super::chat_store;
+use super::labels::{ChatItem, Labels};
 use super::session_owner::SessionOwner;
 
 pub const QUEUE_CAPACITY: usize = 256;
@@ -59,14 +61,24 @@ fn prepare_send(chat: &str, body: &str, observed: bool) -> Result<SendCommand> {
 #[derive(Clone, Default)]
 pub struct ChatService {
     state: Arc<Mutex<ChatState>>,
+    labels: Arc<Mutex<Labels>>,
+    names_path: Option<Arc<PathBuf>>,
+    label_generation: Arc<AtomicU64>,
     chat_list: Option<Arc<PathBuf>>,
 }
 
 impl ChatService {
-    pub fn with_chat_list(path: impl Into<PathBuf>) -> Self {
+    pub fn with_paths(
+        chat_list: impl Into<PathBuf>,
+        names_path: impl Into<PathBuf>,
+        labels: Labels,
+    ) -> Self {
         Self {
             state: Arc::default(),
-            chat_list: Some(Arc::new(path.into())),
+            labels: Arc::new(Mutex::new(labels)),
+            names_path: Some(Arc::new(names_path.into())),
+            label_generation: Arc::default(),
+            chat_list: Some(Arc::new(chat_list.into())),
         }
     }
 
@@ -77,6 +89,36 @@ impl ChatService {
         if let Err(err) = chat_store::save(path, chats) {
             eprintln!("chat list could not be saved: {err}");
         }
+    }
+
+    /// Record display names learned from history sync, live push names or
+    /// metadata, persist them once and wake the UI label refresh.
+    fn learn_names(&self, names: impl IntoIterator<Item = (String, String)>) -> usize {
+        let mut labels = self.labels.lock().expect("chat labels poisoned");
+        let changed = labels.insert(names);
+        if changed == 0 {
+            return 0;
+        }
+        let save_error = self
+            .names_path
+            .as_ref()
+            .and_then(|path| labels.save(path).err());
+        if let Some(err) = save_error {
+            eprintln!("chat names could not be saved: {err}");
+        }
+        drop(labels);
+        self.label_generation.fetch_add(1, Ordering::Relaxed);
+        changed
+    }
+
+    pub fn label_for(&self, jid: &str) -> String {
+        self.labels.lock().expect("chat labels poisoned").label(jid)
+    }
+
+    /// Changes whenever a label may have improved, so the UI can refresh only
+    /// the rows it already shows instead of polling every chat each tick.
+    pub fn label_generation(&self) -> u64 {
+        self.label_generation.load(Ordering::Relaxed)
     }
 
     /// Merge known chats into the projection, then write the combined list.
@@ -129,14 +171,18 @@ impl ChatService {
             .map(|history| history.iter().cloned().collect()))
     }
 
-    pub fn list_chats(&self, offset: usize, limit: usize) -> Result<Vec<String>> {
+    pub fn list_chats(&self, offset: usize, limit: usize) -> Result<Vec<ChatItem>> {
         let state = self.state.lock().expect("chat state poisoned");
+        let labels = self.labels.lock().expect("chat labels poisoned");
         Ok(state
             .chats()
             .iter()
             .skip(offset)
             .take(limit.min(100))
-            .cloned()
+            .map(|jid| ChatItem {
+                jid: jid.clone(),
+                label: labels.label(jid),
+            })
             .collect())
     }
 
@@ -293,6 +339,13 @@ async fn run_session(
                                 if chat.is_empty() {
                                     continue;
                                 }
+                                // History sync carries the display name the phone
+                                // had (saved contact name, group subject or channel
+                                // name), so it is the cheapest name source.
+                                if let Some(name) = &conversation.name {
+                                    chats
+                                        .learn_names(std::iter::once((chat.clone(), name.clone())));
+                                }
                                 chats.ingest(&UiEvent::Chat(chat.clone()));
                                 let _ = tx.try_send(UiEvent::Chat(chat.clone()));
                                 // History sync delivers newest-first; reverse into
@@ -339,7 +392,20 @@ async fn run_session(
             let tx = message_tx.clone();
             let chats = message_chats.clone();
             async move {
-                let chat = ctx.info.source.chat.to_string();
+                let chat_jid = ctx.info.source.chat.clone();
+                let chat = chat_jid.to_string();
+                // In a direct chat the sender's self-set push name is the
+                // contact's name; in a group it is only one member. Outgoing
+                // messages carry our own name, so they are skipped.
+                if !ctx.info.source.is_from_me
+                    && matches!(chat_jid.server, Server::Pn | Server::Lid)
+                    && !ctx.info.push_name.is_empty()
+                {
+                    chats.learn_names(std::iter::once((
+                        chat.clone(),
+                        ctx.info.push_name.to_string(),
+                    )));
+                }
                 let text = describe_message(&ctx.message);
                 let event = message_event(
                     chat,
@@ -461,7 +527,12 @@ pub struct Service {
 impl Service {
     pub fn start() -> Result<Self> {
         let owner = SessionOwner::acquire()?;
-        let chats = ChatService::with_chat_list(SessionOwner::CHAT_LIST);
+        let labels = Labels::load(
+            Path::new(SessionOwner::SESSION_DB),
+            Path::new(SessionOwner::CHAT_NAMES),
+        );
+        let chats =
+            ChatService::with_paths(SessionOwner::CHAT_LIST, SessionOwner::CHAT_NAMES, labels);
         let persisted = chat_store::load(Path::new(SessionOwner::CHAT_LIST));
         // History sync runs once per linked device, so older sessions only have
         // the SDK's message-secret table as a local chat-list source.
@@ -547,7 +618,14 @@ mod tests {
         service.ingest(&observed);
         assert_eq!(service.select(chat).unwrap().unwrap().len(), 1);
         assert_eq!(service.select(chat).unwrap().unwrap()[0].body, "incoming");
-        assert_eq!(service.list_chats(0, 100).unwrap(), [chat]);
+        assert_eq!(service.label_for(chat), "123");
+        let listed: Vec<String> = service
+            .list_chats(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.jid)
+            .collect();
+        assert_eq!(listed, vec![chat.to_owned()]);
         assert_eq!(service.prepare_send(chat, "reply").unwrap().body, "reply");
         service.ingest(&UiEvent::Message {
             chat: chat.into(),
@@ -570,7 +648,13 @@ mod tests {
                 .is_empty()
         );
         assert!(service.prepare_send("456@s.whatsapp.net", "reply").is_ok());
-        assert_eq!(service.list_chats(1, 100).unwrap(), ["456@s.whatsapp.net"]);
+        let tail: Vec<String> = service
+            .list_chats(1, 100)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.jid)
+            .collect();
+        assert_eq!(tail, vec!["456@s.whatsapp.net".to_owned()]);
     }
     #[test]
     fn dropping_gui_notification_does_not_drop_service_projection() {

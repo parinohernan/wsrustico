@@ -11,6 +11,7 @@ pub struct SessionOwner {
 impl SessionOwner {
     pub const SESSION_DB: &'static str = "whatsapp-desktop-session/session.db";
     pub const CHAT_LIST: &'static str = "whatsapp-desktop-session/chats.txt";
+    pub const CHAT_NAMES: &'static str = "whatsapp-desktop-session/chat_names.txt";
 
     pub fn acquire() -> Result<Self> {
         Self::acquire_in(Path::new("whatsapp-desktop-session"))
