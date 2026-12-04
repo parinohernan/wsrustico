@@ -6133,6 +6133,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "diesel",
+ "image",
  "qrcode",
  "slint",
  "tokio",

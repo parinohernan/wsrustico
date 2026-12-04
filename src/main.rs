@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use slint::{
-    ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode,
-    VecModel,
+    ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, Timer,
+    TimerMode, VecModel,
 };
 mod application {
     pub mod chat_state;
@@ -31,6 +31,8 @@ slint::slint! {
         height: 640px;
         background: #111b21;
         default-font-size: 14px;
+        in property <image> app-icon;
+        icon: app-icon;
         in-out property <string> status: "Opening session…";
         in-out property <image> pairing-qr;
         in-out property <[ChatRow]> chats;
@@ -147,6 +149,17 @@ slint::slint! {
             }
         }
     }
+}
+
+/// Window/taskbar icon embedded from the logo. Decoding is best-effort: a
+/// broken asset must not stop the app from starting.
+fn app_icon() -> Option<Image> {
+    let decoded = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(Image::from_rgba8(
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), width, height),
+    ))
 }
 
 fn message_row(entry: &ChatEntry) -> ChatMessage {
@@ -322,6 +335,13 @@ fn drain(
 
 fn main() -> Result<()> {
     let ui = DesktopWindow::new().context("create Slint window")?;
+    // Match the desktop entry so Wayland compositors (GNOME) can associate the
+    // window with its icon in the dock and app switcher. The native window is
+    // created lazily on show, so this still lands before it exists.
+    let _ = slint::set_xdg_app_id("wsrustico");
+    if let Some(icon) = app_icon() {
+        ui.set_app_icon(icon);
+    }
     let service = Service::start()?;
     let commands_tx = service.commands.clone();
     let history_tx = service.history_requests.clone();
