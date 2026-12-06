@@ -1,0 +1,162 @@
+import { VerticalBox, HorizontalBox, ListView, Button, LineEdit } from "std-widgets.slint";
+
+export struct ChatMessage { body: string, outgoing: bool, sent-at: string }
+export struct ChatRow { jid: string, label: string, unread: bool }
+
+export component DesktopWindow inherits Window {
+    title: "wsrustico";
+    width: 740px;
+    height: 640px;
+    background: #111b21;
+    default-font-size: 14px;
+    in property <image> app-icon;
+    icon: app-icon;
+    in-out property <string> status: "Opening session…";
+    in-out property <image> pairing-qr;
+    in-out property <[ChatRow]> chats;
+    in-out property <[ChatMessage]> messages;
+    in-out property <string> selected-chat;
+    in-out property <string> selected-label;
+    in-out property <string> draft;
+    in-out property <bool> send-pending;
+    in-out property <bool> connected;
+    in-out property <string> new-chat-phone;
+    callback select-chat(string);
+    callback send-clicked();
+    callback open-chat-clicked();
+
+    VerticalBox {
+        padding: 16px;
+        spacing: 12px;
+        Text {
+            text: status;
+            color: #c9d6dc;
+            wrap: word-wrap;
+        }
+        if pairing-qr.width > 0 : Image {
+            source: pairing-qr;
+            width: 280px;
+            height: 280px;
+            image-fit: contain;
+        }
+        HorizontalBox {
+            spacing: 12px;
+            vertical-stretch: 1;
+            VerticalBox {
+                width: 200px;
+                vertical-stretch: 1;
+                Text { text: "Chats"; color: #c9d6dc; }
+                HorizontalBox {
+                    spacing: 4px;
+                    LineEdit {
+                        text <=> new-chat-phone;
+                        placeholder-text: "Phone";
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Open";
+                        enabled: connected && new-chat-phone != "";
+                        clicked => { open-chat-clicked(); }
+                    }
+                }
+                ListView {
+                    preferred-height: 0px;
+                    vertical-scrollbar-policy: always-on;
+                    mouse-drag-pan-enabled: true;
+                    for chat in chats : Rectangle {
+                        width: parent.width;
+                        height: 44px;
+                        background: selected-chat == chat.jid ? #245b50 : #202c33;
+                        Text {
+                            text: chat.label;
+                            color: #f1f5f7;
+                            x: 8px;
+                            width: parent.width - (chat.unread ? 30px : 16px);
+                            height: parent.height;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            font-weight: chat.unread ? 700 : 400;
+                        }
+                        if chat.unread : Rectangle {
+                            x: parent.width - 18px;
+                            y: (parent.height - 10px) / 2;
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: #25d366;
+                        }
+                        TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            enabled: !send-pending;
+                            clicked => { select-chat(chat.jid); }
+                        }
+                    }
+                }
+            }
+            VerticalBox {
+                vertical-stretch: 1;
+                Text {
+                    text: selected-chat == "" ? "Select a chat" : selected-label;
+                    color: #f1f5f7;
+                    overflow: elide;
+                }
+                if selected-chat == "" : Text {
+                    text: "Choose a chat to see messages from this session.";
+                    color: #c9d6dc;
+                    wrap: word-wrap;
+                }
+                if selected-chat != "" && messages.length == 0 : Text {
+                    text: "No text in this session for this chat.";
+                    color: #c9d6dc;
+                    wrap: word-wrap;
+                }
+                ListView {
+                    preferred-height: 0px;
+                    for message in messages : Rectangle {
+                        height: bubble.height + 8px;
+                        background: #111b21;
+                        bubble := Rectangle {
+                            x: message.outgoing ? parent.width - self.width - 8px : 8px;
+                            y: 4px;
+                            width: min(parent.width - 16px, 380px);
+                            height: bubble-layout.preferred-height + 8px;
+                            border-radius: 8px;
+                            background: message.outgoing ? #245b50 : #202c33;
+                            bubble-layout := VerticalLayout {
+                                x: 8px;
+                                y: 4px;
+                                width: parent.width - 16px;
+                                spacing: 2px;
+                                Text {
+                                    text: message.body;
+                                    color: #f1f5f7;
+                                    wrap: word-wrap;
+                                }
+                                if message.sent-at != "" : Text {
+                                    text: message.sent-at;
+                                    color: #8696a0;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalBox {
+                    spacing: 8px;
+                    LineEdit {
+                        text <=> draft;
+                        enabled: selected-chat != "" && connected && !send-pending;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: send-pending ? "Sending…" : "Send";
+                        enabled: selected-chat != "" && connected && !send-pending;
+                        clicked => { send-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+}

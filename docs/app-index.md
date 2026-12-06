@@ -175,8 +175,8 @@ the linked-device credentials.
 
 ## Tests
 
-`src/application/index.rs` and `src/application/service.rs` cover duplicate
-`(chat, sender, id)`, outgoing local/echo collapse, batch novelty and replay
-idempotency, oldest-first and bounded history, stable chat paging, per-source
-coverage, delete primitives, reopen after restart, schema-version rejection,
-and bounded text.
+`src/application/index.rs` and the `src/application/service/` modules cover
+duplicate `(chat, sender, id)`, outgoing local/echo collapse, batch novelty and
+replay idempotency, oldest-first and bounded history, stable chat paging,
+per-source coverage, delete primitives, reopen after restart, schema-version
+rejection, and bounded text.

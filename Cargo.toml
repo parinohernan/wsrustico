@@ -16,3 +16,6 @@ slint = { version = "=1.15.1", default-features = false, features = ["std", "bac
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time"] }
 wacore = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "c03cb783aba8938f64e0246e63c5c6873d0ed9ed" }
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "c03cb783aba8938f64e0246e63c5c6873d0ed9ed" }
+
+[build-dependencies]
+slint-build = "=1.15.1"
