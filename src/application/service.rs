@@ -5,14 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::{HookResult, InboundDurabilityHook, async_trait};
 
-use super::chat_state::{ChatEntry, ChatState, bounded_text};
 use super::chat_store;
+use super::index::{ChatEntry, HISTORY_PAGE, MessageIndex, MessageRecord, Source, bounded_text};
 use super::labels::{ChatItem, Labels};
 use super::session_owner::SessionOwner;
 
+pub use super::index::MAX_TEXT_CHARS;
+
 pub const QUEUE_CAPACITY: usize = 256;
-pub const MAX_TEXT_CHARS: usize = 2_048;
 
 pub enum UiEvent {
     Status(String),
@@ -21,11 +23,21 @@ pub enum UiEvent {
         size: u32,
     },
     Chat(String),
+    /// The chat changed; the GUI rereads it from the index. It deliberately
+    /// carries no message body so the index stays the only projection.
     Message {
         chat: String,
-        body: String,
-        outgoing: bool,
-        id: String,
+    },
+    /// A phone number resolved to a registered WhatsApp chat; the GUI selects it
+    /// and enables the composer.
+    OpenChat {
+        chat: String,
+    },
+    /// A new inbound live message. Carries a bounded preview for the desktop
+    /// alert; the GUI still reads the bubble from the index.
+    Incoming {
+        chat: String,
+        preview: String,
     },
     Connected,
 }
@@ -58,36 +70,88 @@ fn prepare_send(chat: &str, body: &str, observed: bool) -> Result<SendCommand> {
     })
 }
 
-#[derive(Clone, Default)]
+/// Reduce a user-typed phone number to the digits WhatsApp expects (country
+/// code + number, no `+`, spaces or punctuation). A leading `00` international
+/// prefix is dropped. Returns `None` when nothing usable remains.
+fn normalize_phone(input: &str) -> Option<String> {
+    let digits: String = input.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.strip_prefix("00").unwrap_or(digits.as_str());
+    (!digits.is_empty()).then(|| digits.to_owned())
+}
+
+/// Resolve a typed phone number to a registered WhatsApp JID. The server is the
+/// authority: an unregistered number is reported instead of being written to
+/// blindly.
+async fn resolve_phone(client: &Client, input: &str) -> Result<Jid, String> {
+    let digits = normalize_phone(input).ok_or_else(|| "Enter a phone number".to_owned())?;
+    let results = client
+        .contacts()
+        .is_on_whatsapp(&[Jid::pn(digits)])
+        .await
+        .map_err(|err| format!("Could not check that number: {err}"))?;
+    let result = results
+        .into_iter()
+        .next()
+        .ok_or_else(|| "WhatsApp returned no result for that number".to_owned())?;
+    if !result.is_registered {
+        return Err("That number is not on WhatsApp".to_owned());
+    }
+    Ok(result.jid)
+}
+
+#[derive(Clone)]
 pub struct ChatService {
-    state: Arc<Mutex<ChatState>>,
+    index: Arc<Mutex<MessageIndex>>,
     labels: Arc<Mutex<Labels>>,
     names_path: Option<Arc<PathBuf>>,
     label_generation: Arc<AtomicU64>,
     chat_list: Option<Arc<PathBuf>>,
 }
 
-impl ChatService {
-    pub fn with_paths(
-        chat_list: impl Into<PathBuf>,
-        names_path: impl Into<PathBuf>,
-        labels: Labels,
-    ) -> Self {
+impl Default for ChatService {
+    fn default() -> Self {
         Self {
-            state: Arc::default(),
+            index: Arc::new(Mutex::new(
+                MessageIndex::in_memory().expect("create in-memory application index"),
+            )),
+            labels: Arc::default(),
+            names_path: None,
+            label_generation: Arc::default(),
+            chat_list: None,
+        }
+    }
+}
+
+impl ChatService {
+    /// Open the durable index at `index_path`. `chat_list` is only the legacy
+    /// human-readable backup written by `seed`; the index is authoritative.
+    pub fn open(
+        index_path: impl Into<PathBuf>,
+        names_path: impl Into<PathBuf>,
+        chat_list: impl Into<PathBuf>,
+        labels: Labels,
+    ) -> Result<Self> {
+        Ok(Self {
+            index: Arc::new(Mutex::new(MessageIndex::open(&index_path.into())?)),
             labels: Arc::new(Mutex::new(labels)),
             names_path: Some(Arc::new(names_path.into())),
             label_generation: Arc::default(),
             chat_list: Some(Arc::new(chat_list.into())),
-        }
+        })
     }
 
+    fn index(&self) -> std::sync::MutexGuard<'_, MessageIndex> {
+        self.index.lock().expect("application index poisoned")
+    }
+
+    /// Rewrite the human-readable chat backup. The index is authoritative, so a
+    /// failure here never blocks ingestion.
     fn persist(&self, chats: &[String]) {
         let Some(path) = &self.chat_list else {
             return;
         };
         if let Err(err) = chat_store::save(path, chats) {
-            eprintln!("chat list could not be saved: {err}");
+            eprintln!("chat list backup could not be saved: {err}");
         }
     }
 
@@ -121,12 +185,8 @@ impl ChatService {
         self.label_generation.load(Ordering::Relaxed)
     }
 
-    pub fn known_jids(&self) -> Vec<String> {
-        self.state
-            .lock()
-            .expect("chat state poisoned")
-            .chats()
-            .to_vec()
+    pub fn known_jids(&self) -> Result<Vec<String>> {
+        self.index().all_chats()
     }
 
     pub fn needs_name(&self, jid: &str) -> bool {
@@ -137,87 +197,131 @@ impl ChatService {
             .is_none()
     }
 
-    /// Merge known chats into the projection, then write the combined list.
-    pub fn seed(&self, chats: impl IntoIterator<Item = String>) {
-        let mut state = self.state.lock().expect("chat state poisoned");
-        for chat in chats {
-            state.record_chat(chat);
-        }
-        let known = state.chats().to_vec();
-        drop(state);
+    /// Import the legacy chat list and the SDK backfill into the index, then
+    /// rewrite the backup once.
+    pub fn seed(&self, chats: impl IntoIterator<Item = String>) -> Result<()> {
+        let chats: Vec<String> = chats.into_iter().filter(|chat| !chat.is_empty()).collect();
+        self.index().record_chats(chats)?;
+        // Write the canonical order, not the raw input (which may contain
+        // duplicates from the two legacy sources).
+        let known = self.index().all_chats()?;
         self.persist(&known);
+        Ok(())
     }
 
-    // SDK callbacks ingest before attempting the lossy GUI notification queue.
-    fn ingest(&self, event: &UiEvent) {
-        let mut state = self.state.lock().expect("chat state poisoned");
-        let new_chat = match event {
-            UiEvent::Chat(chat) => state.record_chat(chat.clone()),
-            UiEvent::Message {
-                chat,
-                body,
-                outgoing,
-                id,
-            } => {
-                let new_chat = state.record_chat(chat.clone());
-                state.record_message(
-                    chat.clone(),
-                    ChatEntry {
-                        body: body.clone(),
-                        outgoing: *outgoing,
-                        id: id.clone(),
-                    },
-                );
-                new_chat
-            }
-            _ => return,
-        };
-        if !new_chat {
-            return;
-        }
-        let known = state.chats().to_vec();
-        drop(state);
-        self.persist(&known);
+    pub fn record_chat(&self, chat: &str, activity: i64) -> Result<bool> {
+        self.index().record_chat(chat, activity)
+    }
+
+    pub fn record_message(&self, message: MessageRecord) -> Result<bool> {
+        self.index().record_message(&message)
+    }
+
+    /// Commit a history-sync conversation in one transaction.
+    pub fn record_messages(&self, messages: &[MessageRecord]) -> Result<usize> {
+        self.index().record_messages(messages)
+    }
+
+    /// Commit a whole inbound batch atomically and report per-row novelty. Used
+    /// by the durability hook before the SDK acknowledges the messages.
+    pub fn record_batch(&self, messages: &[MessageRecord]) -> Result<Vec<bool>> {
+        self.index().record_batch(messages)
+    }
+
+    /// Optimistic insert after `send_text` succeeds. The server echo of the same
+    /// message collapses onto this row because outgoing sender is normalized.
+    pub fn record_local_send(&self, chat: &str, body: &str, id: &str) -> Result<bool> {
+        self.index().record_message(&MessageRecord::outgoing(
+            chat,
+            id,
+            now_secs(),
+            bounded_text(body),
+            Source::LocalSend,
+        ))
     }
 
     pub fn select(&self, chat: &str) -> Result<Option<Vec<ChatEntry>>> {
-        let state = self.state.lock().expect("chat state poisoned");
-        Ok(state
-            .history(chat)
-            .map(|history| history.iter().cloned().collect()))
+        let mut index = self.index();
+        if !index.contains(chat)? {
+            return Ok(None);
+        }
+        Ok(Some(index.history(chat, HISTORY_PAGE)?))
     }
 
     pub fn list_chats(&self, offset: usize, limit: usize) -> Result<Vec<ChatItem>> {
-        let state = self.state.lock().expect("chat state poisoned");
+        let page = self.index().chat_page(offset, limit.min(100))?;
         let labels = self.labels.lock().expect("chat labels poisoned");
-        Ok(state
-            .chats()
-            .iter()
-            .skip(offset)
-            .take(limit.min(100))
-            .map(|jid| ChatItem {
-                jid: jid.clone(),
-                label: labels.label(jid),
+        Ok(page
+            .into_iter()
+            .map(|(jid, unread)| ChatItem {
+                label: labels.label(&jid),
+                jid,
+                unread,
             })
             .collect())
     }
 
+    /// Clear the unread badge when the user opens a chat.
+    pub fn mark_read(&self, chat: &str) -> Result<()> {
+        self.index().mark_read(chat)
+    }
+
+    pub fn coverage(&self) -> Result<Vec<(String, i64)>> {
+        self.index().coverage()
+    }
+
     pub fn prepare_send(&self, chat: &str, body: &str) -> Result<SendCommand> {
-        let state = self.state.lock().expect("chat state poisoned");
-        prepare_send(chat, body, state.contains(chat))
+        let observed = self.index().contains(chat)?;
+        prepare_send(chat, body, observed)
     }
 }
 
-fn message_event(chat: String, text: Option<&str>, outgoing: bool, id: String) -> UiEvent {
-    match text {
-        Some(text) => UiEvent::Message {
-            chat,
-            body: bounded_text(text),
-            outgoing,
-            id,
-        },
-        None => UiEvent::Chat(chat),
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn message_event(chat: String, has_text: bool) -> UiEvent {
+    if has_text {
+        UiEvent::Message { chat }
+    } else {
+        UiEvent::Chat(chat)
     }
+}
+
+/// Turn one SDK message into the durable row plus the bounded preview used by
+/// the desktop alert. Outgoing messages are normalized to an empty sender so
+/// the local optimistic insert and the server self-echo collapse into one row.
+fn build_record(
+    chat: &str,
+    outgoing: bool,
+    sender: &str,
+    id: &str,
+    timestamp: i64,
+    text: &str,
+    source: Source,
+) -> (MessageRecord, String) {
+    let body = bounded_text(text);
+    let preview = body.clone();
+    let record = if outgoing {
+        MessageRecord::outgoing(chat.to_owned(), id.to_owned(), timestamp, body, source)
+    } else {
+        MessageRecord::incoming(
+            chat.to_owned(),
+            if sender.is_empty() {
+                chat.to_owned()
+            } else {
+                sender.to_owned()
+            },
+            id.to_owned(),
+            timestamp,
+            body,
+            source,
+        )
+    };
+    (record, preview)
 }
 
 /// Human-readable stand-in for history entries the prototype cannot render.
@@ -302,7 +406,13 @@ fn qr_pixels(code: &str) -> Result<(Vec<u8>, u32)> {
 /// makes a reconnect cheap. Groups are fetched in small concurrent batches so a
 /// large chat list does not become one burst of requests.
 async fn enrich_names(client: Arc<Client>, chats: ChatService, tx: SyncSender<UiEvent>) {
-    let known = chats.known_jids();
+    let known = match chats.known_jids() {
+        Ok(known) => known,
+        Err(err) => {
+            let _ = tx.try_send(UiEvent::Status(format!("Chat list unavailable: {err}")));
+            return;
+        }
+    };
     let mut found: Vec<(String, String)> = Vec::new();
 
     let channel_jids: Vec<String> = known
@@ -363,15 +473,103 @@ async fn enrich_names(client: Arc<Client>, chats: ChatService, tx: SyncSender<Ui
     }
 }
 
+/// Inbound UI requests handled by the session loop.
+struct SessionRequests {
+    commands: tokio::sync::mpsc::Receiver<SendCommand>,
+    history: tokio::sync::mpsc::Receiver<String>,
+    open: tokio::sync::mpsc::Receiver<String>,
+}
+
+/// Durability hook (W3): commit every decrypted inbound batch to the index
+/// before the SDK acknowledges it. The SDK guarantees at-least-once delivery,
+/// so this must be idempotent. `MessageIndex::record_batch` inserts with
+/// `INSERT OR IGNORE` keyed by `(chat, sender, id)`, so a redelivered batch
+/// inserts nothing, raises no unread count and fires no duplicate alert.
+struct DurabilityHook {
+    chats: ChatService,
+    events: SyncSender<UiEvent>,
+}
+
+#[async_trait]
+impl InboundDurabilityHook for DurabilityHook {
+    async fn on_messages(&self, _client: Arc<Client>, batch: &[InboundMessage]) -> HookResult {
+        let mut records = Vec::with_capacity(batch.len());
+        // Aligned with `records`: the alert payload for a row that turns out to
+        // be new, or `None` when it must not alert (outgoing self-echo).
+        let mut alerts: Vec<Option<(String, String)>> = Vec::with_capacity(batch.len());
+        let mut chats_only = Vec::new();
+        for inbound in batch {
+            let chat = inbound.info.source.chat.to_string();
+            let outgoing = inbound.info.source.is_from_me;
+            let id = inbound.info.id.to_string();
+            let timestamp = inbound.info.timestamp.as_secs();
+            let sender = inbound.info.source.sender.to_string();
+            match describe_message(&inbound.message) {
+                Some(text) => {
+                    let (record, preview) = build_record(
+                        &chat,
+                        outgoing,
+                        &sender,
+                        &id,
+                        timestamp,
+                        &text,
+                        Source::Live,
+                    );
+                    alerts.push((!outgoing).then_some((chat, preview)));
+                    records.push(record);
+                }
+                None => chats_only.push((chat, timestamp)),
+            }
+        }
+        // Diesel is blocking: keep the commit off the async receive pipeline so
+        // it cannot stall the SDK's inbound processing beyond the batch itself.
+        let chats = self.chats.clone();
+        let committed = tokio::task::spawn_blocking(move || -> Result<Vec<bool>> {
+            let flags = chats.record_batch(&records)?;
+            // Non-text messages have no row to commit, but their chat still has
+            // to exist. Failure here is logged, not fatal: it must not suppress
+            // the ACK for messages that were durably stored.
+            for (chat, timestamp) in chats_only {
+                if let Err(err) = chats.record_chat(&chat, timestamp) {
+                    eprintln!("inbound chat could not be indexed: {err}");
+                }
+            }
+            Ok(flags)
+        })
+        .await;
+        let flags = match committed {
+            Ok(Ok(flags)) => flags,
+            Ok(Err(err)) => {
+                eprintln!("inbound batch commit failed; withholding ACK: {err}");
+                return Err(format!("durably indexing inbound batch failed: {err}").into());
+            }
+            Err(err) => {
+                eprintln!("inbound batch task failed; withholding ACK: {err}");
+                return Err(format!("inbound indexing task failed: {err}").into());
+            }
+        };
+        for (inserted, alert) in flags.into_iter().zip(alerts) {
+            if inserted && let Some((chat, preview)) = alert {
+                let _ = self.events.try_send(UiEvent::Incoming { chat, preview });
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn run_session(
     tx: SyncSender<UiEvent>,
     stop: tokio::sync::oneshot::Receiver<()>,
-    mut commands: tokio::sync::mpsc::Receiver<SendCommand>,
-    mut history_requests: tokio::sync::mpsc::Receiver<String>,
+    requests: SessionRequests,
     results: SyncSender<SendOutcome>,
     _owner: SessionOwner,
     chats: ChatService,
 ) -> Result<()> {
+    let SessionRequests {
+        mut commands,
+        history: mut history_requests,
+        open: mut open_requests,
+    } = requests;
     let store = SqliteStore::open(SessionOwner::SESSION_DB)
         .await
         .context("open desktop session store")?;
@@ -386,6 +584,12 @@ async fn run_session(
     let (client_tx, client_rx) = tokio::sync::watch::channel(None::<std::sync::Arc<Client>>);
     let bot = Bot::builder()
         .with_backend(store)
+        // W3: commit each decrypted inbound batch to the index before the SDK
+        // acks it, so a crash between decrypt and callback cannot lose it.
+        .with_inbound_durability_hook(DurabilityHook {
+            chats: chats.clone(),
+            events: tx.clone(),
+        })
         .on_qr_code(move |code, _timeout| {
             let tx = qr_tx.clone();
             async move {
@@ -435,33 +639,76 @@ async fn run_session(
                                     chats
                                         .learn_names(std::iter::once((chat.clone(), name.clone())));
                                 }
-                                chats.ingest(&UiEvent::Chat(chat.clone()));
+                                let activity = conversation.last_msg_timestamp.unwrap_or(0) as i64;
+                                if let Err(err) = chats.record_chat(&chat, activity) {
+                                    eprintln!("history chat could not be indexed: {err}");
+                                }
+                                // One transaction per conversation: a partially
+                                // indexed chunk never becomes visible.
+                                let mut records = Vec::with_capacity(conversation.messages.len());
+                                for entry in &conversation.messages {
+                                    let Some(info) = entry.message.as_option() else {
+                                        continue;
+                                    };
+                                    let Some(text) =
+                                        info.message.as_option().and_then(describe_message)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(key) = info.key.as_option() else {
+                                        continue;
+                                    };
+                                    let Some(id) = key.id.clone().filter(|id| !id.is_empty())
+                                    else {
+                                        continue;
+                                    };
+                                    let outgoing = key.from_me.unwrap_or(false);
+                                    let sender = if outgoing {
+                                        String::new()
+                                    } else {
+                                        key.participant
+                                            .clone()
+                                            .filter(|participant| !participant.is_empty())
+                                            .or_else(|| {
+                                                info.participant
+                                                    .clone()
+                                                    .filter(|participant| !participant.is_empty())
+                                            })
+                                            .unwrap_or_else(|| chat.clone())
+                                    };
+                                    let timestamp = info.message_timestamp.unwrap_or(0) as i64;
+                                    let body = bounded_text(&text);
+                                    records.push(if outgoing {
+                                        MessageRecord::outgoing(
+                                            chat.clone(),
+                                            id,
+                                            timestamp,
+                                            body,
+                                            Source::History,
+                                        )
+                                    } else {
+                                        MessageRecord::incoming(
+                                            chat.clone(),
+                                            sender,
+                                            id,
+                                            timestamp,
+                                            body,
+                                            Source::History,
+                                        )
+                                    });
+                                }
+                                if let Err(err) = chats.record_messages(&records) {
+                                    eprintln!("history sync could not be indexed: {err}");
+                                    let _ = tx.try_send(UiEvent::Status(format!(
+                                        "History sync could not be indexed: {err}"
+                                    )));
+                                }
+                                // One notification per conversation: the GUI
+                                // rereads the whole chat from the index instead
+                                // of refreshing once per message.
                                 let _ = tx.try_send(UiEvent::Chat(chat.clone()));
-                                // History sync delivers newest-first; reverse into
-                                // chronological order before projecting.
-                                let mut messages: Vec<(u64, UiEvent)> = conversation
-                                    .messages
-                                    .iter()
-                                    .filter_map(|entry| {
-                                        let info = entry.message.as_option()?;
-                                        let text = describe_message(info.message.as_option()?)?;
-                                        let key = info.key.as_option()?;
-                                        let id = key.id.clone()?;
-                                        Some((
-                                            info.message_timestamp.unwrap_or(0),
-                                            UiEvent::Message {
-                                                chat: chat.clone(),
-                                                body: bounded_text(&text),
-                                                outgoing: key.from_me.unwrap_or(false),
-                                                id,
-                                            },
-                                        ))
-                                    })
-                                    .collect();
-                                messages.sort_by_key(|(timestamp, _)| *timestamp);
-                                for (_, event) in messages {
-                                    chats.ingest(&event);
-                                    let _ = tx.try_send(event);
+                                if !records.is_empty() {
+                                    let _ = tx.try_send(UiEvent::Message { chat });
                                 }
                             }
                             Ok(None) => break,
@@ -496,13 +743,44 @@ async fn run_session(
                     )));
                 }
                 let text = describe_message(&ctx.message);
-                let event = message_event(
-                    chat,
-                    text.as_deref(),
-                    ctx.info.source.is_from_me,
-                    ctx.info.id.to_string(),
-                );
-                chats.ingest(&event);
+                let outgoing = ctx.info.source.is_from_me;
+                let id = ctx.info.id.to_string();
+                let timestamp = ctx.info.timestamp.as_secs();
+                let source = if ctx.info.unavailable_request_id.is_some() {
+                    Source::Recovered
+                } else {
+                    Source::Live
+                };
+                if let Some(text) = &text {
+                    let (record, preview) = build_record(
+                        &chat,
+                        outgoing,
+                        &ctx.info.source.sender.to_string(),
+                        &id,
+                        timestamp,
+                        text,
+                        source,
+                    );
+                    let inserted = match chats.record_message(record) {
+                        Ok(inserted) => inserted,
+                        Err(err) => {
+                            eprintln!("live message could not be indexed: {err}");
+                            let _ = tx.try_send(UiEvent::Status(format!(
+                                "Message could not be indexed: {err}"
+                            )));
+                            false
+                        }
+                    };
+                    if inserted && !outgoing && source == Source::Live {
+                        let _ = tx.try_send(UiEvent::Incoming {
+                            chat: chat.clone(),
+                            preview,
+                        });
+                    }
+                } else if let Err(err) = chats.record_chat(&chat, timestamp) {
+                    eprintln!("live chat could not be indexed: {err}");
+                }
+                let event = message_event(chat, text.is_some());
                 let _ = tx.try_send(event);
             }
         })
@@ -510,6 +788,9 @@ async fn run_session(
         .await
         .context("build WhatsApp session")?;
 
+    // Reaching this point proves the SDK accepted the backend as supporting the
+    // pending-inbound journal required by durability hooks.
+    eprintln!("session built; inbound durability hook active");
     let mut handle = bot.spawn();
     tokio::pin!(stop);
     loop {
@@ -569,6 +850,31 @@ async fn run_session(
                     }
                 }
             }
+            Some(phone) = open_requests.recv() => {
+                let client = client_rx.borrow().clone();
+                let Some(client) = client else {
+                    let _ = tx.try_send(UiEvent::Status(
+                        "Open chat skipped: session is not connected".into(),
+                    ));
+                    continue;
+                };
+                match resolve_phone(&client, &phone).await {
+                    Ok(jid) => {
+                        let chat = jid.to_string();
+                        if let Err(err) = chats.record_chat(&chat, now_secs()) {
+                            eprintln!("opened chat could not be indexed: {err}");
+                            let _ = tx.try_send(UiEvent::Status(format!(
+                                "Opened chat could not be indexed: {err}"
+                            )));
+                            continue;
+                        }
+                        let _ = tx.try_send(UiEvent::OpenChat { chat });
+                    }
+                    Err(err) => {
+                        let _ = tx.try_send(UiEvent::Status(format!("Open chat failed: {err}")));
+                    }
+                }
+            }
             Some(command) = commands.recv() => {
                 let chat = command.to.to_string();
                 let client = client_rx.borrow().clone();
@@ -590,8 +896,13 @@ async fn run_session(
                         }
                     } => result,
                 };
-                if let Ok(id) = &result {
-                    chats.ingest(&UiEvent::Message { chat: chat.clone(), body: bounded_text(&command.body), outgoing: true, id: id.clone() });
+                if let Ok(id) = &result
+                    && let Err(err) = chats.record_local_send(&chat, &command.body, id)
+                {
+                    eprintln!("sent message could not be indexed: {err}");
+                    let _ = tx.try_send(UiEvent::Status(format!(
+                        "Sent message could not be indexed: {err}"
+                    )));
                 }
                 // Only one send is pending; the separate one-slot result queue cannot
                 // be saturated by low-priority chat or history events.
@@ -608,6 +919,7 @@ pub struct Service {
     pub results: Receiver<SendOutcome>,
     pub commands: tokio::sync::mpsc::Sender<SendCommand>,
     pub history_requests: tokio::sync::mpsc::Sender<String>,
+    pub open_requests: tokio::sync::mpsc::Sender<String>,
     pub chats: ChatService,
     stop: tokio::sync::oneshot::Sender<()>,
     worker: std::thread::JoinHandle<Result<()>>,
@@ -620,18 +932,28 @@ impl Service {
             Path::new(SessionOwner::SESSION_DB),
             Path::new(SessionOwner::CHAT_NAMES),
         );
-        let chats =
-            ChatService::with_paths(SessionOwner::CHAT_LIST, SessionOwner::CHAT_NAMES, labels);
+        let chats = ChatService::open(
+            SessionOwner::INDEX,
+            SessionOwner::CHAT_NAMES,
+            SessionOwner::CHAT_LIST,
+            labels,
+        )?;
         let persisted = chat_store::load(Path::new(SessionOwner::CHAT_LIST));
         // History sync runs once per linked device, so older sessions only have
         // the SDK's message-secret table as a local chat-list source.
         let backfilled = chat_store::seed_from_session_db(Path::new(SessionOwner::SESSION_DB))
             .unwrap_or_default();
-        chats.seed(persisted.into_iter().chain(backfilled));
+        chats.seed(persisted.into_iter().chain(backfilled))?;
+        // Coverage is part of the W2 contract: make the per-source row counts
+        // visible instead of implying the index is complete.
+        if let Ok(coverage) = chats.coverage() {
+            eprintln!("application index coverage: {coverage:?}");
+        }
         let worker_chats = chats.clone();
         let (tx, events) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (commands, commands_rx) = tokio::sync::mpsc::channel(1);
         let (history_requests, history_rx) = tokio::sync::mpsc::channel(8);
+        let (open_requests, open_rx) = tokio::sync::mpsc::channel(4);
         let (results_tx, results) = mpsc::sync_channel(1);
         let (stop, stop_rx) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || -> Result<()> {
@@ -643,8 +965,11 @@ impl Service {
                 .block_on(run_session(
                     tx,
                     stop_rx,
-                    commands_rx,
-                    history_rx,
+                    SessionRequests {
+                        commands: commands_rx,
+                        history: history_rx,
+                        open: open_rx,
+                    },
                     results_tx,
                     owner,
                     worker_chats,
@@ -655,6 +980,7 @@ impl Service {
             results,
             commands,
             history_requests,
+            open_requests,
             chats,
             stop,
             worker,
@@ -678,22 +1004,12 @@ mod tests {
     use super::*;
     #[test]
     fn callback_projection_routes_text_and_non_text_without_sdk_or_network() {
-        match message_event("synthetic-chat".into(), Some("hello"), true, "id".into()) {
-            UiEvent::Message {
-                chat,
-                body,
-                outgoing,
-                id,
-            } => {
-                assert_eq!(
-                    (chat.as_str(), body.as_str(), outgoing, id.as_str()),
-                    ("synthetic-chat", "hello", true, "id")
-                );
-            }
+        match message_event("synthetic-chat".into(), true) {
+            UiEvent::Message { chat } => assert_eq!(chat, "synthetic-chat"),
             _ => panic!("text should route to message"),
         }
         assert!(
-            matches!(message_event("synthetic-chat".into(), None, false, "id".into()), UiEvent::Chat(chat) if chat == "synthetic-chat")
+            matches!(message_event("synthetic-chat".into(), false), UiEvent::Chat(chat) if chat == "synthetic-chat")
         );
     }
     #[test]
@@ -702,9 +1018,9 @@ mod tests {
         let chat = "123@s.whatsapp.net";
         assert!(service.select(chat).unwrap().is_none());
         assert!(service.prepare_send(chat, "reply").is_err());
-        let observed = message_event(chat.into(), Some("incoming"), false, "in-1".into());
-        service.ingest(&observed);
-        service.ingest(&observed);
+        let observed = MessageRecord::incoming(chat, chat, "in-1", 1, "incoming", Source::Live);
+        assert!(service.record_message(observed.clone()).unwrap());
+        assert!(!service.record_message(observed).unwrap());
         assert_eq!(service.select(chat).unwrap().unwrap().len(), 1);
         assert_eq!(service.select(chat).unwrap().unwrap()[0].body, "incoming");
         assert_eq!(service.label_for(chat), "123");
@@ -716,19 +1032,9 @@ mod tests {
             .collect();
         assert_eq!(listed, vec![chat.to_owned()]);
         assert_eq!(service.prepare_send(chat, "reply").unwrap().body, "reply");
-        service.ingest(&UiEvent::Message {
-            chat: chat.into(),
-            body: "reply".into(),
-            outgoing: true,
-            id: "out-1".into(),
-        });
+        service.record_local_send(chat, "reply", "out-1").unwrap();
         assert!(service.select(chat).unwrap().unwrap()[1].outgoing);
-        service.ingest(&message_event(
-            "456@s.whatsapp.net".into(),
-            None,
-            false,
-            "non-text".into(),
-        ));
+        service.record_chat("456@s.whatsapp.net", 2).unwrap();
         assert!(
             service
                 .select("456@s.whatsapp.net")
@@ -746,16 +1052,46 @@ mod tests {
         assert_eq!(tail, vec!["456@s.whatsapp.net".to_owned()]);
     }
     #[test]
+    fn build_record_normalizes_sender_and_keeps_preview() {
+        let (outgoing, preview) =
+            build_record("chat", true, "me", "id-1", 7, "hello", Source::LocalSend);
+        assert!(outgoing.outgoing);
+        assert_eq!(outgoing.sender, "");
+        assert_eq!(outgoing.chat, "chat");
+        assert_eq!(preview, "hello");
+
+        let (incoming, preview) = build_record("chat", false, "", "id-2", 8, "hi", Source::Live);
+        assert!(!incoming.outgoing);
+        assert_eq!(incoming.sender, "chat");
+        assert_eq!(preview, "hi");
+
+        let (grouped, _) = build_record(
+            "g@g.us",
+            false,
+            "them@s.whatsapp.net",
+            "id-3",
+            9,
+            "yo",
+            Source::Live,
+        );
+        assert_eq!(grouped.sender, "them@s.whatsapp.net");
+    }
+
+    #[test]
     fn dropping_gui_notification_does_not_drop_service_projection() {
         let service = ChatService::default();
         let (tx, _rx) = mpsc::sync_channel(0);
-        let event = message_event(
-            "123@s.whatsapp.net".into(),
-            Some("synthetic"),
-            false,
-            "id".into(),
-        );
-        service.ingest(&event);
+        service
+            .record_message(MessageRecord::incoming(
+                "123@s.whatsapp.net",
+                "123@s.whatsapp.net",
+                "id",
+                1,
+                "synthetic",
+                Source::Live,
+            ))
+            .unwrap();
+        let event = message_event("123@s.whatsapp.net".into(), true);
         assert!(tx.try_send(event).is_err());
         assert_eq!(
             service.select("123@s.whatsapp.net").unwrap().unwrap()[0].body,
@@ -763,11 +1099,65 @@ mod tests {
         );
     }
     #[test]
+    fn service_index_survives_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "wsrustico-service-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let index = base.with_extension("db");
+        let names = base.with_extension("names");
+        let chat_list = base.with_extension("chats");
+        let chat = "123@s.whatsapp.net";
+        {
+            let service = ChatService::open(&index, &names, &chat_list, Labels::default()).unwrap();
+            service
+                .record_message(MessageRecord::incoming(
+                    chat,
+                    chat,
+                    "m1",
+                    1,
+                    "durable",
+                    Source::Live,
+                ))
+                .unwrap();
+        }
+        {
+            let service = ChatService::open(&index, &names, &chat_list, Labels::default()).unwrap();
+            let history = service.select(chat).unwrap().unwrap();
+            assert_eq!(history[0].body, "durable");
+        }
+        let _ = std::fs::remove_file(&index);
+        let _ = std::fs::remove_file(index.with_extension("db-wal"));
+        let _ = std::fs::remove_file(index.with_extension("db-shm"));
+        let _ = std::fs::remove_file(&names);
+        let _ = std::fs::remove_file(&chat_list);
+    }
+    #[test]
     fn qr_renders_synthetic_payload() {
         let (pixels, size) = qr_pixels("synthetic-pairing-payload").unwrap();
         assert_eq!(pixels.len(), size as usize * size as usize * 3);
         assert!(pixels[..size as usize * 3 * 20].iter().all(|&p| p == 255));
         assert!(pixels.contains(&0));
+    }
+    #[test]
+    fn phone_normalization_keeps_digits_and_drops_prefixes() {
+        assert_eq!(
+            normalize_phone("+54 9 11 1234-5678"),
+            Some("5491112345678".to_owned())
+        );
+        assert_eq!(
+            normalize_phone("0054 9 11 1234 5678"),
+            Some("5491112345678".to_owned())
+        );
+        assert_eq!(normalize_phone("   "), None);
+        assert_eq!(normalize_phone("00"), None);
+        assert_eq!(
+            normalize_phone("(011) 15-1234-5678"),
+            Some("0111512345678".to_owned())
+        );
     }
     #[test]
     fn send_requires_observed_supported_jid_and_bounded_nonblank_draft() {

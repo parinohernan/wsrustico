@@ -10,6 +10,8 @@ use super::chat_store::jid_user;
 pub struct ChatItem {
     pub jid: String,
     pub label: String,
+    /// True when the chat has unread live messages.
+    pub unread: bool,
 }
 
 /// Longest display name kept. Long subjects are elided by the UI anyway.

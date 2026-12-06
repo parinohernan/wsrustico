@@ -10,6 +10,7 @@ pub struct SessionOwner {
 
 impl SessionOwner {
     pub const SESSION_DB: &'static str = "whatsapp-desktop-session/session.db";
+    pub const INDEX: &'static str = "whatsapp-desktop-session/index.db";
     pub const CHAT_LIST: &'static str = "whatsapp-desktop-session/chats.txt";
     pub const CHAT_NAMES: &'static str = "whatsapp-desktop-session/chat_names.txt";
 
