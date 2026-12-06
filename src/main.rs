@@ -1,5 +1,3 @@
-#![allow(clippy::print_stderr)]
-
 mod ui;
 
 use std::collections::HashSet;
