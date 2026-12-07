@@ -21,7 +21,9 @@
 //!   optimistic insert after a successful `send_text`. Each row carries a
 //!   `source` marker (`live`, `history`, `local_send`, `recovered`) so coverage
 //!   is observable instead of implied.
-//! - Text and media markers are indexed. Media bytes are not downloaded here.
+//! - Text and media markers are indexed, plus bounded media metadata (kind,
+//!   caption, mimetype, byte length, dimensions). Media bytes and key material
+//!   are never stored here.
 //! - **No automatic expiry.** Default retention is indefinite until manual
 //!   deletion (`docs/policy.md`). Revokes and delete/clear events are applied
 //!   through `apply_batch`, `delete_message`, `clear_messages` and `delete_chat`.
@@ -50,10 +52,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Integer, Text};
+use diesel::sql_types::{BigInt, Integer, Nullable, Text};
 
 /// Bump together with a new `migrate` step.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Longest message body kept in the index and shown by the GUI.
 pub const MAX_TEXT_CHARS: usize = 2_048;
@@ -82,6 +84,57 @@ impl Source {
     }
 }
 
+/// Coarse message category stored in the index. Only this kind and bounded
+/// metadata are kept; media keys, direct paths, URLs and hashes never reach
+/// the index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageKind {
+    #[default]
+    Text,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Sticker,
+    Location,
+    Contact,
+    Reaction,
+    Other,
+}
+
+impl MessageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Document => "document",
+            Self::Sticker => "sticker",
+            Self::Location => "location",
+            Self::Contact => "contact",
+            Self::Reaction => "reaction",
+            Self::Other => "other",
+        }
+    }
+
+    /// Parse a stored value. Unknown or future values degrade to `Other`.
+    pub fn from_stored(value: &str) -> Self {
+        match value {
+            "text" => Self::Text,
+            "image" => Self::Image,
+            "video" => Self::Video,
+            "audio" => Self::Audio,
+            "document" => Self::Document,
+            "sticker" => Self::Sticker,
+            "location" => Self::Location,
+            "contact" => Self::Contact,
+            "reaction" => Self::Reaction,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// One message ready to be committed. Callers build this from the SDK model;
 /// the index owns identity normalization and storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +148,13 @@ pub struct MessageRecord {
     pub body: String,
     pub outgoing: bool,
     pub source: Source,
+    pub kind: MessageKind,
+    pub caption: Option<String>,
+    pub mimetype: Option<String>,
+    /// Wire/file length in bytes, when the message advertises one.
+    pub media_length: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
 }
 
 impl MessageRecord {
@@ -114,6 +174,12 @@ impl MessageRecord {
             body: body.into(),
             outgoing: false,
             source,
+            kind: MessageKind::Text,
+            caption: None,
+            mimetype: None,
+            media_length: None,
+            width: None,
+            height: None,
         }
     }
 
@@ -132,6 +198,12 @@ impl MessageRecord {
             body: body.into(),
             outgoing: true,
             source,
+            kind: MessageKind::Text,
+            caption: None,
+            mimetype: None,
+            media_length: None,
+            width: None,
+            height: None,
         }
     }
 }
@@ -144,6 +216,12 @@ pub struct ChatEntry {
     pub id: String,
     pub sender: String,
     pub timestamp: i64,
+    pub kind: MessageKind,
+    pub caption: Option<String>,
+    pub mimetype: Option<String>,
+    pub media_length: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
 }
 
 /// Bounded, single-line-safe display text. Control characters are preserved
@@ -224,6 +302,9 @@ impl MessageIndex {
             }
             if version < 2 {
                 conn.batch_execute(V2)?;
+            }
+            if version < 3 {
+                conn.batch_execute(V3)?;
             }
             conn.batch_execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             Ok(())
@@ -431,11 +512,25 @@ impl MessageIndex {
             sender: String,
             #[diesel(sql_type = BigInt)]
             timestamp: i64,
+            #[diesel(sql_type = Text)]
+            kind: String,
+            #[diesel(sql_type = Nullable<Text>)]
+            caption: Option<String>,
+            #[diesel(sql_type = Nullable<Text>)]
+            mimetype: Option<String>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            media_length: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            width: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            height: Option<i64>,
         }
 
         let rows: Vec<Row> = diesel::sql_query(
-            "SELECT body, outgoing, id, sender, timestamp FROM (\
-                 SELECT body, outgoing, id, sender, timestamp FROM messages \
+            "SELECT body, outgoing, id, sender, timestamp, kind, caption, mimetype, \
+                 media_length, width, height FROM (\
+                 SELECT body, outgoing, id, sender, timestamp, kind, caption, mimetype, \
+                     media_length, width, height FROM messages \
                  WHERE chat = ? ORDER BY timestamp DESC, id DESC LIMIT ?\
              ) ORDER BY timestamp ASC, id ASC",
         )
@@ -451,6 +546,12 @@ impl MessageIndex {
                 id: row.id,
                 sender: row.sender,
                 timestamp: row.timestamp,
+                kind: MessageKind::from_stored(&row.kind),
+                caption: row.caption,
+                mimetype: row.mimetype,
+                media_length: row.media_length,
+                width: row.width,
+                height: row.height,
             })
             .collect())
     }
@@ -558,8 +659,9 @@ impl MessageIndex {
         Self::upsert_chat(conn, &message.chat, message.timestamp)?;
         let inserted = diesel::sql_query(
             "INSERT OR IGNORE INTO messages \
-             (chat, sender, id, timestamp, body, outgoing, source) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (chat, sender, id, timestamp, body, outgoing, source, kind, caption, \
+              mimetype, media_length, width, height) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind::<Text, _>(&message.chat)
         .bind::<Text, _>(sender)
@@ -568,6 +670,12 @@ impl MessageIndex {
         .bind::<Text, _>(&message.body)
         .bind::<Integer, _>(i32::from(message.outgoing))
         .bind::<Text, _>(message.source.as_str())
+        .bind::<Text, _>(message.kind.as_str())
+        .bind::<Nullable<Text>, _>(message.caption.as_deref())
+        .bind::<Nullable<Text>, _>(message.mimetype.as_deref())
+        .bind::<Nullable<BigInt>, _>(message.media_length)
+        .bind::<Nullable<BigInt>, _>(message.width)
+        .bind::<Nullable<BigInt>, _>(message.height)
         .execute(conn)?
             == 1;
         if inserted {
@@ -611,6 +719,17 @@ CREATE INDEX messages_chat_order ON messages (chat, timestamp, id);";
 /// database and an existing v1 database migrate through the same steps.
 const V2: &str = "\
 ALTER TABLE chats ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;";
+
+/// v3 adds bounded media metadata. Only kind, caption, mimetype and sizes are
+/// stored; media keys, direct paths, URLs and hashes are deliberately absent.
+/// Existing rows keep their data and default to `kind = 'text'`.
+const V3: &str = "\
+ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';\
+ALTER TABLE messages ADD COLUMN caption TEXT;\
+ALTER TABLE messages ADD COLUMN mimetype TEXT;\
+ALTER TABLE messages ADD COLUMN media_length INTEGER;\
+ALTER TABLE messages ADD COLUMN width INTEGER;\
+ALTER TABLE messages ADD COLUMN height INTEGER;";
 
 fn ensure_private_file(path: &Path) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
@@ -950,5 +1069,95 @@ mod tests {
         let bounded = bounded_text(&long);
         assert_eq!(bounded.chars().count(), MAX_TEXT_CHARS + 1);
         assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
+    fn message_kind_round_trips_and_unknown_becomes_other() {
+        for kind in [
+            MessageKind::Text,
+            MessageKind::Image,
+            MessageKind::Video,
+            MessageKind::Audio,
+            MessageKind::Document,
+            MessageKind::Sticker,
+            MessageKind::Location,
+            MessageKind::Contact,
+            MessageKind::Reaction,
+            MessageKind::Other,
+        ] {
+            assert_eq!(MessageKind::from_stored(kind.as_str()), kind);
+        }
+        assert_eq!(MessageKind::from_stored("future-kind"), MessageKind::Other);
+        assert_eq!(MessageKind::default(), MessageKind::Text);
+    }
+
+    #[test]
+    fn v2_database_migrates_to_v3_and_defaults_kind_to_text() {
+        let path = temp_path();
+        {
+            let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+            conn.batch_execute(V1).unwrap();
+            conn.batch_execute(V2).unwrap();
+            conn.batch_execute("PRAGMA user_version = 2").unwrap();
+            diesel::sql_query(
+                "INSERT INTO chats (jid, first_seen, last_activity, unread) \
+                 VALUES ('legacy', 1, 10, 0)",
+            )
+            .execute(&mut conn)
+            .unwrap();
+            diesel::sql_query(
+                "INSERT INTO messages (chat, sender, id, timestamp, body, outgoing, source) \
+                 VALUES ('legacy', 'legacy', 'm1', 10, 'old body', 0, 'live')",
+            )
+            .execute(&mut conn)
+            .unwrap();
+        }
+        {
+            let mut index = MessageIndex::open(&path).unwrap();
+            let history = index.history("legacy", 10).unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].body, "old body");
+            assert_eq!(history[0].kind, MessageKind::Text);
+            assert_eq!(history[0].caption, None);
+            assert_eq!(history[0].mimetype, None);
+            assert_eq!(history[0].media_length, None);
+            assert_eq!(history[0].width, None);
+            assert_eq!(history[0].height, None);
+        }
+        {
+            #[derive(QueryableByName)]
+            struct VersionRow {
+                #[diesel(sql_type = Integer)]
+                user_version: i32,
+            }
+            let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+            let version = diesel::sql_query("PRAGMA user_version")
+                .get_result::<VersionRow>(&mut conn)
+                .unwrap();
+            assert_eq!(version.user_version, SCHEMA_VERSION);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn history_returns_media_metadata() {
+        let mut index = MessageIndex::in_memory().unwrap();
+        let mut record = incoming("chat", "chat", "img-1", 5, "[Image] sunset");
+        record.kind = MessageKind::Image;
+        record.caption = Some("sunset".to_owned());
+        record.mimetype = Some("image/jpeg".to_owned());
+        record.media_length = Some(251_000);
+        record.width = Some(1920);
+        record.height = Some(1080);
+        assert!(index.record_message(&record).unwrap());
+        let entry = &index.history("chat", 10).unwrap()[0];
+        assert_eq!(entry.kind, MessageKind::Image);
+        assert_eq!(entry.caption.as_deref(), Some("sunset"));
+        assert_eq!(entry.mimetype.as_deref(), Some("image/jpeg"));
+        assert_eq!(entry.media_length, Some(251_000));
+        assert_eq!(entry.width, Some(1920));
+        assert_eq!(entry.height, Some(1080));
     }
 }

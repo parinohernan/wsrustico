@@ -1,6 +1,13 @@
 import { VerticalBox, HorizontalBox, ListView, Button, LineEdit } from "std-widgets.slint";
 
-export struct ChatMessage { body: string, outgoing: bool, sent-at: string }
+export struct ChatMessage {
+    body: string,
+    outgoing: bool,
+    sent-at: string,
+    kind: string,
+    caption: string,
+    meta: string,
+}
 export struct ChatRow { jid: string, label: string, unread: bool }
 
 export component DesktopWindow inherits Window {
@@ -121,16 +128,24 @@ export component DesktopWindow inherits Window {
                             y: 4px;
                             width: min(parent.width - 16px, 380px);
                             height: bubble-layout.preferred-height + 8px;
-                            border-radius: 8px;
-                            background: message.outgoing ? #245b50 : #202c33;
+                            border-radius: message.kind == "text" ? 8px : 10px;
+                            background: message.kind == "text"
+                                ? (message.outgoing ? #245b50 : #202c33)
+                                : (message.outgoing ? #1f5c50 : #2a3942);
                             bubble-layout := VerticalLayout {
                                 x: 8px;
                                 y: 4px;
                                 width: parent.width - 16px;
-                                spacing: 2px;
+                                spacing: message.kind == "text" ? 2px : 3px;
                                 Text {
                                     text: message.body;
                                     color: #f1f5f7;
+                                    wrap: word-wrap;
+                                }
+                                if message.meta != "" : Text {
+                                    text: message.meta;
+                                    color: #8696a0;
+                                    font-size: 11px;
                                     wrap: word-wrap;
                                 }
                                 if message.sent-at != "" : Text {

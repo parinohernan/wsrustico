@@ -17,11 +17,60 @@ fn format_sent_at(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
+/// Compact wire/file size: bytes below 1 KiB, one decimal for KiB and MiB.
+fn format_bytes(bytes: i64) -> Option<String> {
+    if bytes <= 0 {
+        return None;
+    }
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    let value = bytes as f64;
+    Some(if value < KIB {
+        format!("{bytes} B")
+    } else if value < MIB {
+        format!("{:.1} KB", value / KIB)
+    } else {
+        format!("{:.1} MB", value / MIB)
+    })
+}
+
+/// Dimensions as `W×H`, falling back to a single known edge.
+fn format_dimensions(width: Option<i64>, height: Option<i64>) -> Option<String> {
+    match (width, height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => Some(format!("{width}×{height}")),
+        (Some(width), _) if width > 0 => Some(format!("{width} px")),
+        (_, Some(height)) if height > 0 => Some(format!("{height} px")),
+        _ => None,
+    }
+}
+
+/// Compact human metadata, omitting unknown parts: dimensions, size, mimetype.
+fn format_meta(entry: &ChatEntry) -> String {
+    let mut parts = Vec::new();
+    if let Some(dimensions) = format_dimensions(entry.width, entry.height) {
+        parts.push(dimensions);
+    }
+    if let Some(size) = entry.media_length.and_then(format_bytes) {
+        parts.push(size);
+    }
+    if let Some(mimetype) = entry
+        .mimetype
+        .as_deref()
+        .filter(|mimetype| !mimetype.trim().is_empty())
+    {
+        parts.push(mimetype.to_owned());
+    }
+    parts.join(" · ")
+}
+
 pub(crate) fn message_row(entry: &ChatEntry) -> ChatMessage {
     ChatMessage {
         body: entry.body.clone().into(),
         outgoing: entry.outgoing,
         sent_at: format_sent_at(entry.timestamp).into(),
+        kind: entry.kind.as_str().into(),
+        caption: entry.caption.clone().unwrap_or_default().into(),
+        meta: format_meta(entry).into(),
     }
 }
 
@@ -93,5 +142,47 @@ pub(crate) fn reload_chats(service: &ChatService, chats: &VecModel<ChatRow>) {
     let next = load_chats(service);
     if !same_chats(chats, &next) {
         chats.set_vec(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wsrustico::application::index::MessageKind;
+
+    #[test]
+    fn byte_formatter_uses_compact_units() {
+        assert_eq!(format_bytes(0), None);
+        assert_eq!(format_bytes(512).as_deref(), Some("512 B"));
+        assert_eq!(format_bytes(1_024).as_deref(), Some("1.0 KB"));
+        assert_eq!(format_bytes(251_000).as_deref(), Some("245.1 KB"));
+        assert_eq!(format_bytes(2 * 1_024 * 1_024).as_deref(), Some("2.0 MB"));
+    }
+
+    #[test]
+    fn media_meta_joins_dimensions_size_and_mimetype() {
+        let entry = ChatEntry {
+            body: "[Image] sunset".to_owned(),
+            outgoing: false,
+            id: "m1".to_owned(),
+            sender: "chat".to_owned(),
+            timestamp: 0,
+            kind: MessageKind::Image,
+            caption: Some("sunset".to_owned()),
+            mimetype: Some("image/jpeg".to_owned()),
+            media_length: Some(251_000),
+            width: Some(1920),
+            height: Some(1080),
+        };
+        assert_eq!(format_meta(&entry), "1920×1080 · 245.1 KB · image/jpeg");
+
+        let partial = ChatEntry {
+            mimetype: None,
+            width: None,
+            height: None,
+            media_length: None,
+            ..entry
+        };
+        assert_eq!(format_meta(&partial), "");
     }
 }

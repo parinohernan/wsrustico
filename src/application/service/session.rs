@@ -6,7 +6,7 @@ use std::sync::mpsc::SyncSender;
 use whatsapp_rust::prelude::*;
 
 use crate::application::chat_store;
-use crate::application::index::{MessageRecord, Source, bounded_text};
+use crate::application::index::Source;
 use crate::application::service::inbound::{
     DurabilityHook, Inbound, build_record, classify, message_event,
 };
@@ -236,7 +236,7 @@ pub(crate) async fn run_session(
                                         continue;
                                     };
                                     match classify(message, message.get_ephemeral_expiration()) {
-                                        Inbound::Content(text) => {
+                                        Inbound::Content(content) => {
                                             let Some(key) = info.key.as_option() else {
                                                 continue;
                                             };
@@ -261,25 +261,16 @@ pub(crate) async fn run_session(
                                             };
                                             let timestamp =
                                                 info.message_timestamp.unwrap_or(0) as i64;
-                                            let body = bounded_text(&text);
-                                            records.push(if outgoing {
-                                                MessageRecord::outgoing(
-                                                    chat.clone(),
-                                                    id,
-                                                    timestamp,
-                                                    body,
-                                                    Source::History,
-                                                )
-                                            } else {
-                                                MessageRecord::incoming(
-                                                    chat.clone(),
-                                                    sender,
-                                                    id,
-                                                    timestamp,
-                                                    body,
-                                                    Source::History,
-                                                )
-                                            });
+                                            let (record, _) = build_record(
+                                                &chat,
+                                                outgoing,
+                                                &sender,
+                                                &id,
+                                                timestamp,
+                                                &content,
+                                                Source::History,
+                                            );
+                                            records.push(record);
                                         }
                                         Inbound::Revoke { target_id } if !target_id.is_empty() => {
                                             deletes.push((chat.clone(), target_id));
@@ -400,14 +391,14 @@ pub(crate) async fn run_session(
                     Source::Live
                 };
                 match classify(&ctx.message, ctx.ephemeral_expiration) {
-                    Inbound::Content(text) => {
+                    Inbound::Content(content) => {
                         let (record, preview) = build_record(
                             &chat,
                             outgoing,
                             &ctx.info.source.sender.to_string(),
                             &id,
                             timestamp,
-                            &text,
+                            &content,
                             source,
                         );
                         let inserted = match chats.record_message(record) {

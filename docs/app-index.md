@@ -24,8 +24,10 @@ directory is owner-only (`0700`); the index file is created `0600`.
 ## Schema
 
 Schema changes are versioned with `PRAGMA user_version`. The current version is
-`2`; a database newer than the running build is rejected instead of being
-opened or downgraded.
+`3`; a database newer than the running build is rejected instead of being
+opened or downgraded. v3 adds the media metadata columns with
+`ALTER TABLE ADD COLUMN`, so existing v2 rows survive and default to
+`kind = 'text'`.
 
 ```sql
 CREATE TABLE chats (
@@ -36,18 +38,29 @@ CREATE TABLE chats (
 ) WITHOUT ROWID;
 
 CREATE TABLE messages (
-    chat      TEXT    NOT NULL,
-    sender    TEXT    NOT NULL,
-    id        TEXT    NOT NULL,
-    timestamp INTEGER NOT NULL,   -- Unix seconds
-    body      TEXT    NOT NULL,   -- text or a media marker
-    outgoing  INTEGER NOT NULL,
-    source    TEXT    NOT NULL,   -- live | history | local_send | recovered
+    chat         TEXT    NOT NULL,
+    sender       TEXT    NOT NULL,
+    id           TEXT    NOT NULL,
+    timestamp    INTEGER NOT NULL,   -- Unix seconds
+    body         TEXT    NOT NULL,   -- text or a media marker
+    outgoing     INTEGER NOT NULL,
+    source       TEXT    NOT NULL,   -- live | history | local_send | recovered
+    kind         TEXT    NOT NULL DEFAULT 'text',  -- text | image | video | audio | document | sticker | location | contact | reaction | other
+    caption      TEXT,               -- media caption, when present
+    mimetype     TEXT,               -- e.g. image/jpeg
+    media_length INTEGER,            -- wire/file length in bytes
+    width        INTEGER,            -- pixels, when advertised
+    height       INTEGER,            -- pixels, when advertised
     PRIMARY KEY (chat, sender, id)
 ) WITHOUT ROWID;
 
 CREATE INDEX messages_chat_order ON messages (chat, timestamp, id);
 ```
+
+Media metadata is bounded to the fields above. Media bytes, media keys, direct
+paths, URLs and hashes are **never** written to this database: policy forbids
+key material at rest, so only the coarse kind, caption, mimetype and sizes are
+kept. The GUI renders these as media cards; they are not a download.
 
 ## Identity and idempotency
 
@@ -95,7 +108,9 @@ fires no duplicate alert. The three outcomes are:
 - The `on_message` callback inserts the same rows afterwards; because the hook
   already stored them, `record_message` returns `false` and the callback does
   not re-alert. The callback remains the fallback if the hook is absent.
-- Non-text messages create only the chat row; no message/alert is invented.
+- Messages without indexable content (protocol/unsupported) create only the
+  chat row. Media messages are indexed as a marker plus bounded metadata, and
+  their preview is the same marker text.
 
 ### What is proven locally vs. owned by the SDK
 
@@ -177,10 +192,14 @@ preview, media or export path for it.
   notifications; those still rely on the event-only `on_message` path. A crash
   after the hook commits but before the ACK lands replays the batch, which the
   idempotent insert absorbs. History chunks are not ACK-gated by this hook.
-- **Media:** only text and media markers are indexed. Media bytes are not
-  downloaded or cached here.
-- **Deletion/revoke:** `delete_message`/`delete_chat` exist as tested
-  primitives but are not wired to SDK events.
+- **Media:** text plus a bounded media marker and metadata (kind, caption,
+  mimetype, byte length, image/video dimensions) are indexed. Media bytes,
+  keys, direct paths, URLs and hashes are not stored, downloaded or cached
+  here. No preview/download affordance exists yet (W4b).
+- **Deletion/revoke:** wired to the SDK (see *Deletion and restricted content*).
+  `delete_message`, `clear_messages` and `delete_chat` are the primitives;
+  revokes and delete events are applied before the relevant ACK. History-sync
+  revoke stubs that carry no protocol message remain unmappable.
 
 ## Migration and backup
 
@@ -203,4 +222,6 @@ the linked-device credentials.
 duplicate `(chat, sender, id)`, outgoing local/echo collapse, batch novelty and
 replay idempotency, oldest-first and bounded history, stable chat paging,
 per-source coverage, delete primitives, reopen after restart, schema-version
-rejection, and bounded text.
+rejection, v2→v3 migration, media metadata round-trips, restricted-content
+exclusion before metadata extraction, and bounded text. The GUI model covers
+the compact byte/dimension formatter and meta string.
