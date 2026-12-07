@@ -22,12 +22,16 @@
 //!   `source` marker (`live`, `history`, `local_send`, `recovered`) so coverage
 //!   is observable instead of implied.
 //! - Text and media markers are indexed. Media bytes are not downloaded here.
-//! - **No retention or expiry yet.** Rows are kept until a W0 policy lands.
-//! - **No private-chat filtering yet.** The index is only read by the local
-//!   GUI today; the W0/W5 permission model must land before CLI/MCP reads.
-//! - The SDK inbound durability hook (W3) is not registered here, so a crash
-//!   between decrypt and this write can still lose a live message. History
-//!   chunks and newsletter traffic are not ACK-gated by that hook either.
+//! - **No retention or expiry.** Default retention is indefinite until manual
+//!   deletion (`docs/policy.md`); delete/revoke is not wired to SDK events yet.
+//! - **No private-chat filtering here.** The GUI is owner full-access; the W0
+//!   grant model must be enforced before CLI/MCP reads, media or sends.
+//! - Restricted content (view-once/disappearing) must be excluded per W0; this
+//!   module does not filter it yet.
+//! - Live 1:1 and group batches are ACK-gated by the W3 inbound durability hook
+//!   (`service/inbound.rs`) before they reach this write. History chunks,
+//!   newsletter/channel traffic, PDO recovery and group notifications are not
+//!   covered by that hook.
 //!
 //! # Migration, backup and rollback
 //!

@@ -142,11 +142,18 @@ is no "load older" control yet.
 
 ## Known gaps
 
-- **Retention:** no automatic expiry or deletion. Rows are kept until a W0
-  retention/export decision lands.
-- **Private-chat filtering:** not implemented. The index is only read by the
-  local GUI today. The W0/W5 permission model must land before CLI or MCP
-  reads, and before any export.
+- **Retention:** default retention is indefinite until manual deletion (W0,
+  `docs/policy.md`). Automatic expiry is intentionally not implemented.
+  `delete_message`/`delete_chat` exist but are not yet wired to SDK
+  delete/revoke events.
+- **Private-chat filtering:** the W0 grant model (`docs/policy.md`) is decided but
+  not enforced here. The index is only read by the local GUI today (owner
+  full-access). CLI/MCP reads, media and sends must enforce per-chat grants
+  before they are exposed (W5–W7), and before any export.
+- **Restricted content:** view-once and disappearing content must be excluded
+  from indexing, previews, media, export and CLI/MCP by default (W0). The index
+  does not filter it yet; the W3 hook currently commits whatever text marker the
+  batch carries.
 - **Durability:** live 1:1 and group messages are ACK-gated by the W3 inbound
   durability hook and committed before acknowledgement. The hook does **not**
   see newsletter/channel traffic, PDO placeholder recoveries, or group
