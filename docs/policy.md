@@ -46,6 +46,10 @@ implies `media` or `send`.
 The owner (GUI) is implicitly authorized for the whole account and all of its
 chats; the grant model exists to bound non-GUI clients.
 
+Enforcement primitive: `src/application/policy.rs` implements this model with
+deny-by-default grants and tests. The authenticated local IPC that calls it lands
+in W5; no CLI/MCP surface exists yet.
+
 ## Send policy: bounded autonomous sending
 
 GUI sends remain deliberate owner actions: pressing send is the authorization.
@@ -104,18 +108,21 @@ previews, media download, export and any CLI/MCP exposure.
   policy decision plus an SDK metadata audit; this baseline does not authorize
   it.
 
-The W3 inbound durability hook must therefore not commit restricted bodies: a
-batch that contains restricted content commits only the allowed ordinary rows
-(and a restricted marker), or withholds the row, but never the restricted body.
+The W3 inbound durability hook must therefore not commit restricted bodies. The
+inbound classifier (`service/inbound.rs`) decides `Restricted` before any write,
+and the hook, live and history paths all use it: a restricted message commits no
+row at all; only its chat row is kept. The body is never stored, previewed,
+downloaded, exported or exposed.
 
 ## Retention, deletion and backups
 
 Default retention is **indefinite until the owner deletes it**. Nothing expires
 automatically in this baseline.
 
-- **Delete/revoke propagation:** an SDK delete/revoke event removes or tombstones
-  the indexed message. `delete_message`/`delete_chat` primitives already exist and
-  must be wired to those events in W2.
+- **Delete/revoke propagation:** an SDK revoke, delete-for-me, clear-chat or
+  delete-chat event is applied to the index. Revokes and deletes run inside the
+  inbound batch transaction before the ACK. `delete_message`,
+  `clear_messages` and `delete_chat` are the primitives.
 - **Media cache:** bounded by a configurable disk budget; least-recently-used
   eviction. Partial downloads are cleaned up. The cache never holds restricted
   content.

@@ -25,14 +25,15 @@ impl InboundDurabilityHook for DurabilityHook {
         // be new, or `None` when it must not alert (outgoing self-echo).
         let mut alerts: Vec<Option<(String, String)>> = Vec::with_capacity(batch.len());
         let mut chats_only = Vec::new();
+        let mut deletes: Vec<(String, String)> = Vec::new();
         for inbound in batch {
             let chat = inbound.info.source.chat.to_string();
             let outgoing = inbound.info.source.is_from_me;
             let id = inbound.info.id.to_string();
             let timestamp = inbound.info.timestamp.as_secs();
             let sender = inbound.info.source.sender.to_string();
-            match describe_message(&inbound.message) {
-                Some(text) => {
+            match classify(&inbound.message, inbound.ephemeral_expiration) {
+                Inbound::Content(text) => {
                     let (record, preview) = build_record(
                         &chat,
                         outgoing,
@@ -45,14 +46,24 @@ impl InboundDurabilityHook for DurabilityHook {
                     alerts.push((!outgoing).then_some((chat, preview)));
                     records.push(record);
                 }
-                None => chats_only.push((chat, timestamp)),
+                Inbound::Revoke { target_id } => {
+                    if !target_id.is_empty() {
+                        deletes.push((chat.clone(), target_id));
+                    }
+                    chats_only.push((chat, timestamp));
+                }
+                // Restricted content is never stored: the chat survives, the
+                // body does not. We do not archive, preview or export it.
+                Inbound::Restricted | Inbound::NoContent => {
+                    chats_only.push((chat, timestamp));
+                }
             }
         }
         // Diesel is blocking: keep the commit off the async receive pipeline so
         // it cannot stall the SDK's inbound processing beyond the batch itself.
         let chats = self.chats.clone();
         let committed = tokio::task::spawn_blocking(move || -> Result<Vec<bool>> {
-            let flags = chats.record_batch(&records)?;
+            let flags = chats.apply_batch(&records, &deletes)?;
             // Non-text messages have no row to commit, but their chat still has
             // to exist. Failure here is logged, not fatal: it must not suppress
             // the ACK for messages that were durably stored.
@@ -125,6 +136,42 @@ pub(crate) fn build_record(
     (record, preview)
 }
 
+/// What one inbound SDK message means for the index.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Inbound {
+    /// Ordinary content that may be indexed, with its display text.
+    Content(String),
+    /// View-once or disappearing content: never store the body.
+    Restricted,
+    /// A revoke for another message; delete it by its original id.
+    Revoke { target_id: String },
+    /// No indexable content (protocol setting, empty message, unsupported).
+    NoContent,
+}
+
+/// Classify a raw SDK message before anything is stored. This must run on the
+/// raw `wa::Message`, not on `get_base_message()`: the base unwraps view-once
+/// and ephemeral wrappers and would expose exactly the content we exclude.
+pub(crate) fn classify(message: &wa::Message, ephemeral_expiration: Option<u32>) -> Inbound {
+    if message.is_view_once() || ephemeral_expiration.is_some_and(|expiration| expiration > 0) {
+        return Inbound::Restricted;
+    }
+    if let Some(protocol) = message.protocol_message.as_option()
+        && protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
+    {
+        let target_id = protocol
+            .key
+            .as_option()
+            .and_then(|key| key.id.clone())
+            .unwrap_or_default();
+        return Inbound::Revoke { target_id };
+    }
+    match describe_message(message) {
+        Some(text) => Inbound::Content(text),
+        None => Inbound::NoContent,
+    }
+}
+
 /// Human-readable stand-in for history entries the prototype cannot render.
 /// Text and captions keep their content; everything else becomes a bracketed
 /// marker so a click on a media-only chat still shows something.
@@ -183,6 +230,48 @@ pub(crate) fn describe_message(message: &wa::Message) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_excludes_restricted_content() {
+        let mut text = wa::Message::default();
+        text.conversation = Some("hi".to_owned());
+        assert_eq!(classify(&text, None), Inbound::Content("hi".to_owned()));
+        // Disappearing content is identified by its per-message expiration.
+        assert_eq!(classify(&text, Some(86_400)), Inbound::Restricted);
+        assert_eq!(classify(&text, Some(0)), Inbound::Content("hi".to_owned()));
+
+        // View-once is recognized even inline on an image message.
+        let mut image = wa::message::ImageMessage::default();
+        image.view_once = Some(true);
+        image.caption = Some("secret".to_owned());
+        let mut view_once = wa::Message::default();
+        view_once.image_message = whatsapp_rust::protobuf::MessageField::some(image);
+        assert_eq!(classify(&view_once, None), Inbound::Restricted);
+    }
+
+    #[test]
+    fn classify_routes_revoke_to_its_target_id() {
+        let mut key = wa::MessageKey::default();
+        key.id = Some("orig-1".to_owned());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+        protocol.key = whatsapp_rust::protobuf::MessageField::some(key);
+        let mut revoke = wa::Message::default();
+        revoke.protocol_message = whatsapp_rust::protobuf::MessageField::some(protocol);
+        assert_eq!(
+            classify(&revoke, None),
+            Inbound::Revoke {
+                target_id: "orig-1".to_owned()
+            }
+        );
+
+        // A non-revoke protocol message stays opaque instead of being indexed.
+        let mut setting_protocol = wa::message::ProtocolMessage::default();
+        setting_protocol.r#type = Some(wa::message::protocol_message::Type::EPHEMERAL_SETTING);
+        let mut setting = wa::Message::default();
+        setting.protocol_message = whatsapp_rust::protobuf::MessageField::some(setting_protocol);
+        assert_eq!(classify(&setting, None), Inbound::NoContent);
+    }
 
     #[test]
     fn callback_projection_routes_text_and_non_text_without_sdk_or_network() {

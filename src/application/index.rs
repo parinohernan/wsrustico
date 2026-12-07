@@ -22,12 +22,14 @@
 //!   `source` marker (`live`, `history`, `local_send`, `recovered`) so coverage
 //!   is observable instead of implied.
 //! - Text and media markers are indexed. Media bytes are not downloaded here.
-//! - **No retention or expiry.** Default retention is indefinite until manual
-//!   deletion (`docs/policy.md`); delete/revoke is not wired to SDK events yet.
-//! - **No private-chat filtering here.** The GUI is owner full-access; the W0
-//!   grant model must be enforced before CLI/MCP reads, media or sends.
-//! - Restricted content (view-once/disappearing) must be excluded per W0; this
-//!   module does not filter it yet.
+//! - **No automatic expiry.** Default retention is indefinite until manual
+//!   deletion (`docs/policy.md`). Revokes and delete/clear events are applied
+//!   through `apply_batch`, `delete_message`, `clear_messages` and `delete_chat`.
+//! - **No private-chat filtering here.** The GUI is owner full-access; the
+//!   tested grant primitives live in `application/policy.rs` and must be
+//!   enforced before CLI/MCP reads, media or sends.
+//! - Restricted content (view-once/disappearing) never reaches this module: the
+//!   inbound classifier drops the body before insert.
 //! - Live 1:1 and group batches are ACK-gated by the W3 inbound durability hook
 //!   (`service/inbound.rs`) before they reach this write. History chunks,
 //!   newsletter/channel traffic, PDO recovery and group notifications are not
@@ -266,19 +268,37 @@ impl MessageIndex {
     }
 
     /// Commit a batch in one transaction and report, per row in input order,
-    /// whether that row was new. All-or-nothing: a failure rolls back the whole
-    /// batch, which is what the inbound durability hook needs before it lets
-    /// the SDK acknowledge the messages.
+    /// whether that row was new.
     pub fn record_batch(&mut self, messages: &[MessageRecord]) -> Result<Vec<bool>> {
+        self.apply_batch(messages, &[])
+    }
+
+    /// Commit inserts and deletes in one transaction and report, per insert in
+    /// input order, whether that row was new. Inserts run before deletes so a
+    /// revoke that lands in the same batch as its target still wins.
+    /// All-or-nothing: a failure rolls back the whole batch, which is what the
+    /// inbound durability hook needs before it lets the SDK acknowledge the
+    /// messages.
+    pub fn apply_batch(
+        &mut self,
+        messages: &[MessageRecord],
+        deletes: &[(String, String)],
+    ) -> Result<Vec<bool>> {
         self.conn
             .transaction::<_, diesel::result::Error, _>(|conn| {
                 let mut inserted = Vec::with_capacity(messages.len());
                 for message in messages {
                     inserted.push(Self::insert_message(conn, message)?);
                 }
+                for (chat, id) in deletes {
+                    diesel::sql_query("DELETE FROM messages WHERE chat = ? AND id = ?")
+                        .bind::<Text, _>(chat)
+                        .bind::<Text, _>(id)
+                        .execute(conn)?;
+                }
                 Ok(inserted)
             })
-            .context("record message batch in application index")
+            .context("apply message batch to application index")
     }
 
     /// Commit a batch in one transaction. Returns how many rows were new.
@@ -470,22 +490,28 @@ impl MessageIndex {
         Ok(row.count)
     }
 
-    /// Primitive for a future delete-for-me / revoke path. The caller passes
-    /// the same normalized sender stored by `insert_message` (empty for
-    /// outgoing). Kept test-only until the delete/revoke path is wired.
-    #[cfg(test)]
-    pub fn delete_message(&mut self, chat: &str, sender: &str, id: &str) -> Result<bool> {
-        let changed =
-            diesel::sql_query("DELETE FROM messages WHERE chat = ? AND sender = ? AND id = ?")
-                .bind::<Text, _>(chat)
-                .bind::<Text, _>(sender)
-                .bind::<Text, _>(id)
-                .execute(&mut self.conn)
-                .context("delete message from application index")?;
+    /// Delete one message by its chat and id. Ids are unique within a chat, so
+    /// a revoke that carries only the original id still matches regardless of
+    /// sender normalization, device suffix or LID/PN form.
+    pub fn delete_message(&mut self, chat: &str, id: &str) -> Result<bool> {
+        let changed = diesel::sql_query("DELETE FROM messages WHERE chat = ? AND id = ?")
+            .bind::<Text, _>(chat)
+            .bind::<Text, _>(id)
+            .execute(&mut self.conn)
+            .context("delete message from application index")?;
         Ok(changed > 0)
     }
 
-    #[cfg(test)]
+    /// Drop every message in a chat but keep the chat row (clear-chat).
+    pub fn clear_messages(&mut self, chat: &str) -> Result<usize> {
+        let changed = diesel::sql_query("DELETE FROM messages WHERE chat = ?")
+            .bind::<Text, _>(chat)
+            .execute(&mut self.conn)
+            .context("clear messages from application index")?;
+        Ok(changed)
+    }
+
+    /// Drop a chat and all its messages (delete-chat).
     pub fn delete_chat(&mut self, chat: &str) -> Result<()> {
         self.conn
             .transaction::<_, diesel::result::Error, _>(|conn| {
@@ -767,12 +793,35 @@ mod tests {
         index
             .record_message(&incoming("a", "a", "2", 2, "two"))
             .unwrap();
-        assert!(index.delete_message("a", "a", "1").unwrap());
-        assert!(!index.delete_message("a", "a", "1").unwrap());
+        assert!(index.delete_message("a", "1").unwrap());
+        assert!(!index.delete_message("a", "1").unwrap());
         assert_eq!(index.message_count().unwrap(), 1);
         index.delete_chat("a").unwrap();
         assert_eq!(index.message_count().unwrap(), 0);
         assert!(!index.contains("a").unwrap());
+    }
+
+    #[test]
+    fn revoke_in_same_batch_wins_over_its_target_insert() {
+        let mut index = MessageIndex::in_memory().unwrap();
+        let insert = incoming("a", "a", "1", 1, "hello");
+        // The revoke deletes id "1" after the insert in the same transaction.
+        let flags = index
+            .apply_batch(&[insert], &[("a".to_owned(), "1".to_owned())])
+            .unwrap();
+        assert_eq!(flags, vec![true]);
+        assert_eq!(index.message_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_messages_keeps_the_chat_row() {
+        let mut index = MessageIndex::in_memory().unwrap();
+        index
+            .record_message(&incoming("a", "a", "1", 1, "one"))
+            .unwrap();
+        assert_eq!(index.clear_messages("a").unwrap(), 1);
+        assert_eq!(index.message_count().unwrap(), 0);
+        assert!(index.contains("a").unwrap());
     }
 
     #[test]

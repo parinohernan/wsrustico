@@ -140,20 +140,37 @@ second as a fallback. A chat view loads the newest `HISTORY_PAGE` (200) messages
 and returns them oldest-first for display; older rows stay in the index. There
 is no "load older" control yet.
 
+## Deletion and restricted content
+
+Deletion is applied from the SDK, not only from a manual primitive:
+
+- `ProtocolMessage::Revoke` in an inbound batch deletes the original row by
+  `(chat, id)` inside the same transaction as the rest of the batch, before the
+  ACK. The live `on_message` path repeats it idempotently.
+- `DeleteMessageForMeUpdate` deletes one row; `ClearChatUpdate` drops a chat's
+  messages but keeps the chat row; `DeleteChatUpdate` drops the chat and its
+  messages. Each refresh the GUI through a `UiEvent`.
+- History-sync protocol revokes are applied the same way. Revoke *stubs* with no
+  protocol message cannot be mapped to an original id and are not applied; this
+  is a known gap.
+
+Restricted content (view-once and disappearing) is excluded **before** the
+index: the raw `wa::Message` is classified first, and `Inbound::Restricted`
+stores no body. Only the chat row is kept. There is no bypass, silent archive,
+preview, media or export path for it.
+
 ## Known gaps
 
 - **Retention:** default retention is indefinite until manual deletion (W0,
-  `docs/policy.md`). Automatic expiry is intentionally not implemented.
-  `delete_message`/`delete_chat` exist but are not yet wired to SDK
-  delete/revoke events.
-- **Private-chat filtering:** the W0 grant model (`docs/policy.md`) is decided but
-  not enforced here. The index is only read by the local GUI today (owner
-  full-access). CLI/MCP reads, media and sends must enforce per-chat grants
-  before they are exposed (W5–W7), and before any export.
-- **Restricted content:** view-once and disappearing content must be excluded
-  from indexing, previews, media, export and CLI/MCP by default (W0). The index
-  does not filter it yet; the W3 hook currently commits whatever text marker the
-  batch carries.
+  `docs/policy.md`). Automatic expiry is intentionally not implemented. Revokes
+  and delete/clear events are applied (see above).
+- **Private-chat filtering:** the W0 grant model is implemented as tested
+  primitives in `src/application/policy.rs` (deny-by-default, separate
+  read/media/send). The index is only read by the local GUI today (owner
+  full-access); CLI/MCP reads, media and sends must call the policy before they
+  are exposed (W5–W7), and before any export.
+- **Restricted content:** excluded before the index (see above); no restricted
+  body is stored, previewed, downloaded or exported.
 - **Durability:** live 1:1 and group messages are ACK-gated by the W3 inbound
   durability hook and committed before acknowledgement. The hook does **not**
   see newsletter/channel traffic, PDO placeholder recoveries, or group

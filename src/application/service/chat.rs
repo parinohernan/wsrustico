@@ -140,6 +140,31 @@ impl ChatService {
         self.index().record_batch(messages)
     }
 
+    /// Commit inserts and deletes in one transaction. Used by the durability
+    /// hook so a revoke in the same batch is applied atomically with its peers.
+    pub fn apply_batch(
+        &self,
+        messages: &[MessageRecord],
+        deletes: &[(String, String)],
+    ) -> Result<Vec<bool>> {
+        self.index().apply_batch(messages, deletes)
+    }
+
+    /// Delete one message by `(chat, id)` (revoke or delete-for-me).
+    pub fn delete_message(&self, chat: &str, id: &str) -> Result<bool> {
+        self.index().delete_message(chat, id)
+    }
+
+    /// Drop a chat's messages but keep the chat row (clear-chat).
+    pub fn clear_messages(&self, chat: &str) -> Result<usize> {
+        self.index().clear_messages(chat)
+    }
+
+    /// Drop a chat and all its messages (delete-chat).
+    pub fn delete_chat(&self, chat: &str) -> Result<()> {
+        self.index().delete_chat(chat)
+    }
+
     /// Optimistic insert after `send_text` succeeds. The server echo of the same
     /// message collapses onto this row because outgoing sender is normalized.
     pub fn record_local_send(&self, chat: &str, body: &str, id: &str) -> Result<bool> {

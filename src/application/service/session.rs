@@ -8,7 +8,7 @@ use whatsapp_rust::prelude::*;
 use crate::application::chat_store;
 use crate::application::index::{MessageRecord, Source, bounded_text};
 use crate::application::service::inbound::{
-    DurabilityHook, build_record, describe_message, message_event,
+    DurabilityHook, Inbound, build_record, classify, message_event,
 };
 use crate::application::service::{ChatService, SendOutcome, SessionRequests, UiEvent, now_secs};
 use crate::application::session_owner::SessionOwner;
@@ -157,9 +157,11 @@ pub(crate) async fn run_session(
     let message_tx = tx.clone();
     let connected_tx = tx.clone();
     let names_tx = tx.clone();
+    let delete_tx = tx.clone();
     let history_chats = chats.clone();
     let message_chats = chats.clone();
     let names_chats = chats.clone();
+    let delete_chats = chats.clone();
     let (client_tx, client_rx) = tokio::sync::watch::channel(None::<std::sync::Arc<Client>>);
     let bot = Bot::builder()
         .with_backend(store)
@@ -225,58 +227,71 @@ pub(crate) async fn run_session(
                                 // One transaction per conversation: a partially
                                 // indexed chunk never becomes visible.
                                 let mut records = Vec::with_capacity(conversation.messages.len());
+                                let mut deletes = Vec::new();
                                 for entry in &conversation.messages {
                                     let Some(info) = entry.message.as_option() else {
                                         continue;
                                     };
-                                    let Some(text) =
-                                        info.message.as_option().and_then(describe_message)
-                                    else {
+                                    let Some(message) = info.message.as_option() else {
                                         continue;
                                     };
-                                    let Some(key) = info.key.as_option() else {
-                                        continue;
-                                    };
-                                    let Some(id) = key.id.clone().filter(|id| !id.is_empty())
-                                    else {
-                                        continue;
-                                    };
-                                    let outgoing = key.from_me.unwrap_or(false);
-                                    let sender = if outgoing {
-                                        String::new()
-                                    } else {
-                                        key.participant
-                                            .clone()
-                                            .filter(|participant| !participant.is_empty())
-                                            .or_else(|| {
-                                                info.participant
+                                    match classify(message, message.get_ephemeral_expiration()) {
+                                        Inbound::Content(text) => {
+                                            let Some(key) = info.key.as_option() else {
+                                                continue;
+                                            };
+                                            let Some(id) =
+                                                key.id.clone().filter(|id| !id.is_empty())
+                                            else {
+                                                continue;
+                                            };
+                                            let outgoing = key.from_me.unwrap_or(false);
+                                            let sender = if outgoing {
+                                                String::new()
+                                            } else {
+                                                key.participant
                                                     .clone()
                                                     .filter(|participant| !participant.is_empty())
-                                            })
-                                            .unwrap_or_else(|| chat.clone())
-                                    };
-                                    let timestamp = info.message_timestamp.unwrap_or(0) as i64;
-                                    let body = bounded_text(&text);
-                                    records.push(if outgoing {
-                                        MessageRecord::outgoing(
-                                            chat.clone(),
-                                            id,
-                                            timestamp,
-                                            body,
-                                            Source::History,
-                                        )
-                                    } else {
-                                        MessageRecord::incoming(
-                                            chat.clone(),
-                                            sender,
-                                            id,
-                                            timestamp,
-                                            body,
-                                            Source::History,
-                                        )
-                                    });
+                                                    .or_else(|| {
+                                                        info.participant.clone().filter(
+                                                            |participant| !participant.is_empty(),
+                                                        )
+                                                    })
+                                                    .unwrap_or_else(|| chat.clone())
+                                            };
+                                            let timestamp =
+                                                info.message_timestamp.unwrap_or(0) as i64;
+                                            let body = bounded_text(&text);
+                                            records.push(if outgoing {
+                                                MessageRecord::outgoing(
+                                                    chat.clone(),
+                                                    id,
+                                                    timestamp,
+                                                    body,
+                                                    Source::History,
+                                                )
+                                            } else {
+                                                MessageRecord::incoming(
+                                                    chat.clone(),
+                                                    sender,
+                                                    id,
+                                                    timestamp,
+                                                    body,
+                                                    Source::History,
+                                                )
+                                            });
+                                        }
+                                        Inbound::Revoke { target_id } if !target_id.is_empty() => {
+                                            deletes.push((chat.clone(), target_id));
+                                        }
+                                        // Restricted and opaque entries are not
+                                        // stored; the chat row above still exists.
+                                        Inbound::Restricted
+                                        | Inbound::Revoke { .. }
+                                        | Inbound::NoContent => {}
+                                    }
                                 }
-                                if let Err(err) = chats.record_messages(&records) {
+                                if let Err(err) = chats.apply_batch(&records, &deletes) {
                                     eprintln!("history sync could not be indexed: {err}");
                                     let _ = tx.try_send(UiEvent::Status(format!(
                                         "History sync could not be indexed: {err}"
@@ -303,6 +318,61 @@ pub(crate) async fn run_session(
                 .await;
             }
         })
+        .on_event_for(
+            &[
+                EventKind::DeleteChatUpdate,
+                EventKind::ClearChatUpdate,
+                EventKind::DeleteMessageForMeUpdate,
+            ],
+            move |event, _client| {
+                let tx = delete_tx.clone();
+                let chats = delete_chats.clone();
+                async move {
+                    enum Change {
+                        Chat(String),
+                        Messages(String),
+                        Message(String, String),
+                    }
+                    let change = match &*event {
+                        Event::DeleteChatUpdate(update) => Change::Chat(update.jid.to_string()),
+                        Event::ClearChatUpdate(update) => Change::Messages(update.jid.to_string()),
+                        Event::DeleteMessageForMeUpdate(update) => {
+                            Change::Message(update.chat_jid.to_string(), update.message_id.clone())
+                        }
+                        // `on_event_for` only dispatches the kinds above.
+                        _ => return,
+                    };
+                    let chat = match &change {
+                        Change::Chat(chat) | Change::Messages(chat) => chat.clone(),
+                        Change::Message(chat, _) => chat.clone(),
+                    };
+                    let chats = chats.clone();
+                    let applied = tokio::task::spawn_blocking(move || -> Result<()> {
+                        match change {
+                            Change::Chat(chat) => chats.delete_chat(&chat),
+                            Change::Messages(chat) => chats.clear_messages(&chat).map(|_| ()),
+                            Change::Message(chat, id) => {
+                                chats.delete_message(&chat, &id).map(|_| ())
+                            }
+                        }
+                    })
+                    .await;
+                    match applied {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            let _ = tx.try_send(UiEvent::Status(format!(
+                                "Delete could not be applied: {err}"
+                            )));
+                        }
+                        Err(err) => {
+                            let _ =
+                                tx.try_send(UiEvent::Status(format!("Delete task failed: {err}")));
+                        }
+                    }
+                    let _ = tx.try_send(UiEvent::Message { chat });
+                }
+            },
+        )
         .on_message(move |ctx| {
             let tx = message_tx.clone();
             let chats = message_chats.clone();
@@ -321,7 +391,6 @@ pub(crate) async fn run_session(
                         ctx.info.push_name.to_string(),
                     )));
                 }
-                let text = describe_message(&ctx.message);
                 let outgoing = ctx.info.source.is_from_me;
                 let id = ctx.info.id.to_string();
                 let timestamp = ctx.info.timestamp.as_secs();
@@ -330,37 +399,53 @@ pub(crate) async fn run_session(
                 } else {
                     Source::Live
                 };
-                if let Some(text) = &text {
-                    let (record, preview) = build_record(
-                        &chat,
-                        outgoing,
-                        &ctx.info.source.sender.to_string(),
-                        &id,
-                        timestamp,
-                        text,
-                        source,
-                    );
-                    let inserted = match chats.record_message(record) {
-                        Ok(inserted) => inserted,
-                        Err(err) => {
-                            eprintln!("live message could not be indexed: {err}");
-                            let _ = tx.try_send(UiEvent::Status(format!(
-                                "Message could not be indexed: {err}"
-                            )));
-                            false
+                match classify(&ctx.message, ctx.ephemeral_expiration) {
+                    Inbound::Content(text) => {
+                        let (record, preview) = build_record(
+                            &chat,
+                            outgoing,
+                            &ctx.info.source.sender.to_string(),
+                            &id,
+                            timestamp,
+                            &text,
+                            source,
+                        );
+                        let inserted = match chats.record_message(record) {
+                            Ok(inserted) => inserted,
+                            Err(err) => {
+                                eprintln!("live message could not be indexed: {err}");
+                                let _ = tx.try_send(UiEvent::Status(format!(
+                                    "Message could not be indexed: {err}"
+                                )));
+                                false
+                            }
+                        };
+                        if inserted && !outgoing && source == Source::Live {
+                            let _ = tx.try_send(UiEvent::Incoming {
+                                chat: chat.clone(),
+                                preview,
+                            });
                         }
-                    };
-                    if inserted && !outgoing && source == Source::Live {
-                        let _ = tx.try_send(UiEvent::Incoming {
-                            chat: chat.clone(),
-                            preview,
-                        });
+                        let _ = tx.try_send(message_event(chat, true));
                     }
-                } else if let Err(err) = chats.record_chat(&chat, timestamp) {
-                    eprintln!("live chat could not be indexed: {err}");
+                    Inbound::Revoke { target_id } => {
+                        // The durability hook already applied this in the same
+                        // transaction as the batch; repeating it is idempotent
+                        // and covers the event-only path.
+                        if !target_id.is_empty()
+                            && let Err(err) = chats.delete_message(&chat, &target_id)
+                        {
+                            eprintln!("revoke could not be applied: {err}");
+                        }
+                        let _ = tx.try_send(message_event(chat, true));
+                    }
+                    Inbound::Restricted | Inbound::NoContent => {
+                        if let Err(err) = chats.record_chat(&chat, timestamp) {
+                            eprintln!("live chat could not be indexed: {err}");
+                        }
+                        let _ = tx.try_send(message_event(chat, false));
+                    }
                 }
-                let event = message_event(chat, text.is_some());
-                let _ = tx.try_send(event);
             }
         })
         .build()
