@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod inbound;
+pub mod media;
 pub mod session;
 
 use anyhow::{Context, Result};
@@ -39,7 +40,32 @@ pub enum UiEvent {
         chat: String,
         preview: String,
     },
+    /// A bounded RGBA preview for one image. Produced off the UI thread only
+    /// after an explicit click.
+    MediaReady {
+        chat: String,
+        id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    /// The requested image could not be produced. `retryable` is false when
+    /// repeating the same request cannot succeed (oversize, unavailable after
+    /// restart).
+    MediaFailed {
+        chat: String,
+        id: String,
+        reason: String,
+        retryable: bool,
+    },
     Connected,
+}
+
+/// Image requests handled by the session loop. One download runs at a time:
+/// a new `Load` or a matching `Cancel` aborts the previous one.
+pub enum MediaRequest {
+    Load { chat: String, id: String },
+    Cancel { chat: String },
 }
 
 pub struct SendCommand {
@@ -64,6 +90,7 @@ pub(crate) struct SessionRequests {
     pub(crate) commands: tokio::sync::mpsc::Receiver<SendCommand>,
     pub(crate) history: tokio::sync::mpsc::Receiver<String>,
     pub(crate) open: tokio::sync::mpsc::Receiver<String>,
+    pub(crate) media: tokio::sync::mpsc::Receiver<MediaRequest>,
 }
 
 pub struct Service {
@@ -72,6 +99,7 @@ pub struct Service {
     pub commands: tokio::sync::mpsc::Sender<SendCommand>,
     pub history_requests: tokio::sync::mpsc::Sender<String>,
     pub open_requests: tokio::sync::mpsc::Sender<String>,
+    pub media_requests: tokio::sync::mpsc::Sender<MediaRequest>,
     pub chats: ChatService,
     stop: tokio::sync::oneshot::Sender<()>,
     worker: std::thread::JoinHandle<Result<()>>,
@@ -106,6 +134,7 @@ impl Service {
         let (commands, commands_rx) = tokio::sync::mpsc::channel(1);
         let (history_requests, history_rx) = tokio::sync::mpsc::channel(8);
         let (open_requests, open_rx) = tokio::sync::mpsc::channel(4);
+        let (media_requests, media_rx) = tokio::sync::mpsc::channel(4);
         let (results_tx, results) = mpsc::sync_channel(1);
         let (stop, stop_rx) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || -> Result<()> {
@@ -121,6 +150,7 @@ impl Service {
                         commands: commands_rx,
                         history: history_rx,
                         open: open_rx,
+                        media: media_rx,
                     },
                     results_tx,
                     owner,
@@ -133,6 +163,7 @@ impl Service {
             commands,
             history_requests,
             open_requests,
+            media_requests,
             chats,
             stop,
             worker,

@@ -60,7 +60,9 @@ CREATE INDEX messages_chat_order ON messages (chat, timestamp, id);
 Media metadata is bounded to the fields above. Media bytes, media keys, direct
 paths, URLs and hashes are **never** written to this database: policy forbids
 key material at rest, so only the coarse kind, caption, mimetype and sizes are
-kept. The GUI renders these as media cards; they are not a download.
+kept. The GUI renders these as media cards; the card itself is not a download.
+Image bytes are fetched only on an explicit click through the bounded,
+in-memory pipeline described in [media.md](media.md).
 
 ## Identity and idempotency
 
@@ -109,8 +111,8 @@ fires no duplicate alert. The three outcomes are:
   already stored them, `record_message` returns `false` and the callback does
   not re-alert. The callback remains the fallback if the hook is absent.
 - Messages without indexable content (protocol/unsupported) create only the
-  chat row. Media messages are indexed as a marker plus bounded metadata, and
-  their preview is the same marker text.
+  chat row. Media messages are indexed as a marker plus bounded metadata and
+  render as a card; the card is not a download.
 
 ### What is proven locally vs. owned by the SDK
 
@@ -194,8 +196,12 @@ preview, media or export path for it.
   idempotent insert absorbs. History chunks are not ACK-gated by this hook.
 - **Media:** text plus a bounded media marker and metadata (kind, caption,
   mimetype, byte length, image/video dimensions) are indexed. Media bytes,
-  keys, direct paths, URLs and hashes are not stored, downloaded or cached
-  here. No preview/download affordance exists yet (W4b).
+  keys, direct paths, URLs and hashes are not stored. Image previews are
+  metadata cards until an explicit click starts one bounded, in-memory download
+  ([media.md](media.md)); there is no thumbnail auto-fetch and no disk cache.
+  Images received before a restart cannot be re-fetched because their keys are
+  not persisted; the card says so. Audio/video/document playback is not
+  implemented.
 - **Deletion/revoke:** wired to the SDK (see *Deletion and restricted content*).
   `delete_message`, `clear_messages` and `delete_chat` are the primitives;
   revokes and delete events are applied before the relevant ACK. History-sync
@@ -223,5 +229,7 @@ duplicate `(chat, sender, id)`, outgoing local/echo collapse, batch novelty and
 replay idempotency, oldest-first and bounded history, stable chat paging,
 per-source coverage, delete primitives, reopen after restart, schema-version
 rejection, v2→v3 migration, media metadata round-trips, restricted-content
-exclusion before metadata extraction, and bounded text. The GUI model covers
-the compact byte/dimension formatter and meta string.
+exclusion before metadata extraction, and bounded text. `service/media.rs` and
+`ui/media.rs` cover image decode bounds, corrupt input, declared oversize,
+descriptor eviction, preview projection and preview-cache eviction. The GUI
+model covers the compact byte/dimension formatter and meta string.

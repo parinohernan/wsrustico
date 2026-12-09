@@ -3,9 +3,10 @@ use std::sync::mpsc::Receiver;
 
 use slint::{Image, Model, Rgb8Pixel, SharedPixelBuffer, VecModel};
 
-use wsrustico::application::service::{ChatService, UiEvent};
+use wsrustico::application::service::{ChatService, MediaRequest, UiEvent};
 
 use super::alerts::{AlertState, notify_desktop};
+use super::media::{PreviewCache, PreviewState};
 use super::model::{message_row, set_chat_unread};
 use super::{ChatMessage, ChatRow, DesktopWindow};
 
@@ -14,13 +15,19 @@ pub(crate) fn select_chat(
     service: &ChatService,
     chats: &VecModel<ChatRow>,
     rows: &VecModel<ChatMessage>,
+    previews: &PreviewCache,
     chat: &str,
 ) {
     ui.set_selected_label(service.label_for(chat).into());
     match service.select(chat) {
         Ok(Some(history)) => {
             ui.set_selected_chat(chat.into());
-            rows.set_vec(history.iter().map(message_row).collect::<Vec<_>>());
+            rows.set_vec(
+                history
+                    .iter()
+                    .map(|entry| message_row(entry, chat, previews))
+                    .collect::<Vec<_>>(),
+            );
             if let Err(err) = service.mark_read(chat) {
                 ui.set_status(format!("Could not clear unread: {err}").into());
             }
@@ -62,10 +69,55 @@ pub(crate) fn show_message(
     service: &ChatService,
     chats: &VecModel<ChatRow>,
     rows: &VecModel<ChatMessage>,
+    previews: &PreviewCache,
     chat: String,
 ) {
     if ui.get_selected_chat() == chat {
-        select_chat(ui, service, chats, rows, &chat);
+        select_chat(ui, service, chats, rows, previews, &chat);
+    }
+}
+
+/// What the caller should do after an image click.
+pub(crate) enum MediaRequestOutcome {
+    /// State changed to `Loading`; the visible rows must be rebuilt.
+    Queued,
+    /// The request was refused; show this message.
+    Rejected(String),
+    /// Already loading/ready, or a non-retryable failure: nothing to do.
+    Ignored,
+}
+
+/// Explicit click handler for one image card. Never fetches on list render.
+pub(crate) fn request_media(
+    ui: &DesktopWindow,
+    media_tx: &tokio::sync::mpsc::Sender<MediaRequest>,
+    previews: &PreviewCache,
+    chat: &str,
+    id: &str,
+) -> MediaRequestOutcome {
+    if !ui.get_connected() {
+        return MediaRequestOutcome::Rejected("Connect before loading media".to_owned());
+    }
+    match previews.peek(chat, id) {
+        Some(PreviewState::Loading) | Some(PreviewState::Ready(_)) => {
+            return MediaRequestOutcome::Ignored;
+        }
+        // Repeating a request that cannot succeed would only churn the pipeline.
+        Some(PreviewState::Failed {
+            retryable: false, ..
+        }) => return MediaRequestOutcome::Ignored,
+        _ => {}
+    }
+    previews.set_loading(chat, id);
+    match media_tx.try_send(MediaRequest::Load {
+        chat: chat.to_owned(),
+        id: id.to_owned(),
+    }) {
+        Ok(()) => MediaRequestOutcome::Queued,
+        Err(err) => {
+            previews.remove(chat, id);
+            MediaRequestOutcome::Rejected(format!("Media queue unavailable: {err}"))
+        }
     }
 }
 
@@ -75,6 +127,7 @@ pub(crate) fn drain(
     service: &ChatService,
     chats: &VecModel<ChatRow>,
     rows: &VecModel<ChatMessage>,
+    previews: &PreviewCache,
     alerts: &mut AlertState,
 ) -> bool {
     let mut dirty = false;
@@ -114,9 +167,41 @@ pub(crate) fn drain(
             }
             UiEvent::Message { chat } => {
                 dirty = true;
-                show_message(ui, service, chats, rows, chat);
+                show_message(ui, service, chats, rows, previews, chat);
                 if ui.get_connected() && ui.get_status().starts_with("Connected. Waiting") {
                     ui.set_status("Connected.".into());
+                }
+            }
+            UiEvent::MediaReady {
+                chat,
+                id,
+                width,
+                height,
+                rgba,
+            } => {
+                previews.set_ready(&chat, &id, width, height, &rgba);
+                dirty = true;
+                if ui.get_selected_chat() == chat {
+                    show_message(ui, service, chats, rows, previews, chat);
+                }
+            }
+            UiEvent::MediaFailed {
+                chat,
+                id,
+                reason,
+                retryable,
+            } => {
+                if reason == "cancelled" {
+                    previews.remove(&chat, &id);
+                } else {
+                    if ui.get_selected_chat() == chat {
+                        ui.set_status(format!("Image could not be loaded: {reason}").into());
+                    }
+                    previews.set_failed(&chat, &id, reason, retryable);
+                }
+                dirty = true;
+                if ui.get_selected_chat() == chat {
+                    show_message(ui, service, chats, rows, previews, chat);
                 }
             }
             UiEvent::Incoming { chat, preview } => {
@@ -140,7 +225,7 @@ pub(crate) fn drain(
             UiEvent::OpenChat { chat } => {
                 dirty = true;
                 let label = service.label_for(&chat);
-                select_chat(ui, service, chats, rows, &chat);
+                select_chat(ui, service, chats, rows, previews, &chat);
                 ui.set_new_chat_phone("".into());
                 ui.set_status(format!("Chat opened with {label}").into());
             }

@@ -7,10 +7,13 @@ use anyhow::{Context, Result};
 use slint::{
     ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
 };
-use wsrustico::application::service::Service;
+use wsrustico::application::service::{MediaRequest, Service};
 
 use ui::alerts::AlertState;
-use ui::controller::{drain, request_history, select_chat, show_message};
+use ui::controller::{
+    MediaRequestOutcome, drain, request_history, request_media, select_chat, show_message,
+};
+use ui::media::PreviewCache;
 use ui::model::reload_chats;
 use ui::{ChatMessage, ChatRow, DesktopWindow};
 
@@ -38,10 +41,12 @@ fn main() -> Result<()> {
     let commands_tx = service.commands.clone();
     let history_tx = service.history_requests.clone();
     let open_tx = service.open_requests.clone();
+    let media_tx = service.media_requests.clone();
     let chat_service = service.chats.clone();
     let weak = ui.as_weak();
     let chats = std::rc::Rc::new(VecModel::<ChatRow>::default());
     let rows = std::rc::Rc::new(VecModel::<ChatMessage>::default());
+    let previews = std::rc::Rc::new(PreviewCache::new());
     ui.set_chats(ModelRc::from(chats.clone()));
     ui.set_messages(ModelRc::from(rows.clone()));
     let selected_service = chat_service.clone();
@@ -49,15 +54,29 @@ fn main() -> Result<()> {
     let selected_rows = rows.clone();
     let selected_ui = ui.as_weak();
     let selected_history = history_tx.clone();
+    let selected_media = media_tx.clone();
+    let selected_previews = previews.clone();
+    let previous_chat = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let requested = std::rc::Rc::new(std::cell::RefCell::new(HashSet::new()));
     let selected_requested = requested.clone();
     ui.on_select_chat(move |chat| {
         if let Some(ui) = selected_ui.upgrade() {
+            let previous = previous_chat.borrow().clone();
+            if previous != chat.as_str() && !previous.is_empty() {
+                // Leaving a chat cancels its pending preview and clears the
+                // spinner state so returning later starts from a clean card.
+                let _ = selected_media.try_send(MediaRequest::Cancel {
+                    chat: previous.clone(),
+                });
+                selected_previews.clear_loading_for_chat(&previous);
+            }
+            *previous_chat.borrow_mut() = chat.to_string();
             select_chat(
                 &ui,
                 &selected_service,
                 &selected_chats,
                 &selected_rows,
+                &selected_previews,
                 &chat,
             );
             request_history(
@@ -103,6 +122,28 @@ fn main() -> Result<()> {
             }
         }
     });
+    let media_ui = ui.as_weak();
+    let media_service = chat_service.clone();
+    let media_chats = chats.clone();
+    let media_rows = rows.clone();
+    let media_previews = previews.clone();
+    let media_requests = media_tx.clone();
+    ui.on_media_clicked(move |chat, id| {
+        if let Some(ui) = media_ui.upgrade() {
+            match request_media(&ui, &media_requests, &media_previews, &chat, &id) {
+                MediaRequestOutcome::Queued => show_message(
+                    &ui,
+                    &media_service,
+                    &media_chats,
+                    &media_rows,
+                    &media_previews,
+                    chat.to_string(),
+                ),
+                MediaRequestOutcome::Rejected(message) => ui.set_status(message.into()),
+                MediaRequestOutcome::Ignored => {}
+            }
+        }
+    });
     let (rx, results_rx, stop_tx, worker) = service.into_parts();
     let mut label_generation = u64::MAX;
     let mut alerts = AlertState::default();
@@ -110,13 +151,21 @@ fn main() -> Result<()> {
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(30), move || {
         if let Some(ui) = weak.upgrade() {
-            let mut dirty = drain(&ui, &rx, &chat_service, &chats, &rows, &mut alerts);
+            let mut dirty = drain(
+                &ui,
+                &rx,
+                &chat_service,
+                &chats,
+                &rows,
+                &previews,
+                &mut alerts,
+            );
             if let Ok(outcome) = results_rx.try_recv() {
                 ui.set_send_pending(false);
                 match outcome.result {
                     Ok(_) => {
                         dirty = true;
-                        show_message(&ui, &chat_service, &chats, &rows, outcome.chat);
+                        show_message(&ui, &chat_service, &chats, &rows, &previews, outcome.chat);
                         ui.set_draft("".into());
                         ui.set_status("Send API succeeded; remote delivery not confirmed.".into());
                     }

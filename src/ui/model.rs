@@ -1,8 +1,9 @@
-use slint::{Model, VecModel};
+use slint::{Image, Model, VecModel};
 
-use wsrustico::application::index::ChatEntry;
+use wsrustico::application::index::{ChatEntry, MessageKind};
 use wsrustico::application::service::ChatService;
 
+use super::media::{PreviewCache, PreviewState};
 use super::{ChatMessage, ChatRow};
 
 /// Local send time for a bubble. Index timestamps are Unix seconds; a zero or
@@ -63,7 +64,47 @@ fn format_meta(entry: &ChatEntry) -> String {
     parts.join(" · ")
 }
 
-pub(crate) fn message_row(entry: &ChatEntry) -> ChatMessage {
+/// Preview projection for one row. Only images are previewable; every other
+/// kind keeps the W4a metadata card and a neutral, non-clickable state.
+fn preview_fields(
+    kind: MessageKind,
+    chat: &str,
+    id: &str,
+    previews: &PreviewCache,
+) -> (Image, &'static str, String, bool) {
+    if kind != MessageKind::Image {
+        return (Image::default(), "", String::new(), false);
+    }
+    match previews.state(chat, id) {
+        None => (
+            Image::default(),
+            "idle",
+            "Tap to view image".to_owned(),
+            true,
+        ),
+        Some(PreviewState::Loading) => (
+            Image::default(),
+            "loading",
+            "Loading image…".to_owned(),
+            false,
+        ),
+        Some(PreviewState::Ready(image)) => (image, "ready", String::new(), false),
+        Some(PreviewState::Failed { reason, retryable }) => (
+            Image::default(),
+            "failed",
+            if retryable {
+                "Could not load image · tap to retry".to_owned()
+            } else {
+                reason
+            },
+            retryable,
+        ),
+    }
+}
+
+pub(crate) fn message_row(entry: &ChatEntry, chat: &str, previews: &PreviewCache) -> ChatMessage {
+    let (preview, preview_state, preview_hint, preview_clickable) =
+        preview_fields(entry.kind, chat, &entry.id, previews);
     ChatMessage {
         body: entry.body.clone().into(),
         outgoing: entry.outgoing,
@@ -71,6 +112,12 @@ pub(crate) fn message_row(entry: &ChatEntry) -> ChatMessage {
         kind: entry.kind.as_str().into(),
         caption: entry.caption.clone().unwrap_or_default().into(),
         meta: format_meta(entry).into(),
+        chat: chat.into(),
+        id: entry.id.clone().into(),
+        preview,
+        preview_state: preview_state.into(),
+        preview_hint: preview_hint.into(),
+        preview_clickable,
     }
 }
 
@@ -184,5 +231,38 @@ mod tests {
             ..entry
         };
         assert_eq!(format_meta(&partial), "");
+    }
+
+    fn entry(kind: MessageKind) -> ChatEntry {
+        ChatEntry {
+            body: "[Image] x".to_owned(),
+            outgoing: false,
+            id: "m1".to_owned(),
+            sender: "chat".to_owned(),
+            timestamp: 0,
+            kind,
+            caption: None,
+            mimetype: None,
+            media_length: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn preview_projection_only_offers_images() {
+        let previews = PreviewCache::new();
+        let text = message_row(&entry(MessageKind::Text), "chat", &previews);
+        assert!(!text.preview_clickable);
+        assert_eq!(text.preview_state.as_str(), "");
+
+        let idle = message_row(&entry(MessageKind::Image), "chat", &previews);
+        assert!(idle.preview_clickable);
+        assert_eq!(idle.preview_state.as_str(), "idle");
+
+        previews.set_failed("chat", "m1", "Too large".to_owned(), false);
+        let failed = message_row(&entry(MessageKind::Image), "chat", &previews);
+        assert!(!failed.preview_clickable);
+        assert_eq!(failed.preview_hint.as_str(), "Too large");
     }
 }

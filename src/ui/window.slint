@@ -7,6 +7,12 @@ export struct ChatMessage {
     kind: string,
     caption: string,
     meta: string,
+    chat: string,
+    id: string,
+    preview: image,
+    preview-state: string,
+    preview-hint: string,
+    preview-clickable: bool,
 }
 export struct ChatRow { jid: string, label: string, unread: bool }
 
@@ -31,6 +37,7 @@ export component DesktopWindow inherits Window {
     callback select-chat(string);
     callback send-clicked();
     callback open-chat-clicked();
+    callback media-clicked(string, string);
 
     VerticalBox {
         padding: 16px;
@@ -137,10 +144,41 @@ export component DesktopWindow inherits Window {
                                 y: 4px;
                                 width: parent.width - 16px;
                                 spacing: message.kind == "text" ? 2px : 3px;
-                                Text {
+                                if message.kind == "image" && message.preview-state == "ready" : Image {
+                                    source: message.preview;
+                                    width: parent.width;
+                                    height: 220px;
+                                    image-fit: contain;
+                                }
+                                if !(message.kind == "image" && message.preview-state == "ready") : Text {
                                     text: message.body;
                                     color: #f1f5f7;
                                     wrap: word-wrap;
+                                }
+                                if message.kind == "image" && message.preview-state == "ready" && message.caption != "" : Text {
+                                    text: message.caption;
+                                    color: #f1f5f7;
+                                    wrap: word-wrap;
+                                }
+                                if message.kind == "image" && message.preview-state != "ready" : Rectangle {
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: #1f2c34;
+                                    Text {
+                                        text: message.preview-hint;
+                                        color: #8696a0;
+                                        font-size: 12px;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if message.preview-clickable : TouchArea {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        clicked => { media-clicked(message.chat, message.id); }
+                                    }
                                 }
                                 if message.meta != "" : Text {
                                     text: message.meta;

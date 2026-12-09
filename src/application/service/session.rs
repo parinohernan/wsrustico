@@ -6,11 +6,14 @@ use std::sync::mpsc::SyncSender;
 use whatsapp_rust::prelude::*;
 
 use crate::application::chat_store;
-use crate::application::index::Source;
+use crate::application::index::{MessageKind, Source};
 use crate::application::service::inbound::{
     DurabilityHook, Inbound, build_record, classify, message_event,
 };
-use crate::application::service::{ChatService, SendOutcome, SessionRequests, UiEvent, now_secs};
+use crate::application::service::media::{MediaCache, load_image};
+use crate::application::service::{
+    ChatService, MediaRequest, SendOutcome, SessionRequests, UiEvent, now_secs,
+};
 use crate::application::session_owner::SessionOwner;
 
 /// Reduce a user-typed phone number to the digits WhatsApp expects (country
@@ -148,6 +151,7 @@ pub(crate) async fn run_session(
         mut commands,
         history: mut history_requests,
         open: mut open_requests,
+        media: mut media_requests,
     } = requests;
     let store = SqliteStore::open(SessionOwner::SESSION_DB)
         .await
@@ -162,6 +166,11 @@ pub(crate) async fn run_session(
     let message_chats = chats.clone();
     let names_chats = chats.clone();
     let delete_chats = chats.clone();
+    // Descriptors live for this session only. Nothing here is persisted.
+    let media = std::sync::Arc::new(MediaCache::new());
+    let history_media = media.clone();
+    let message_media = media.clone();
+    let delete_media = media.clone();
     let (client_tx, client_rx) = tokio::sync::watch::channel(None::<std::sync::Arc<Client>>);
     let bot = Bot::builder()
         .with_backend(store)
@@ -199,6 +208,7 @@ pub(crate) async fn run_session(
         .on_event_for(&[EventKind::HistorySync], move |event, _client| {
             let tx = history_tx.clone();
             let chats = history_chats.clone();
+            let media = history_media.clone();
             async move {
                 let Event::HistorySync(sync) = &*event else {
                     return;
@@ -261,6 +271,15 @@ pub(crate) async fn run_session(
                                             };
                                             let timestamp =
                                                 info.message_timestamp.unwrap_or(0) as i64;
+                                            if content.kind == MessageKind::Image
+                                                && let Some(image) = message
+                                                    .get_base_message()
+                                                    .image_message
+                                                    .as_option()
+                                                    .cloned()
+                                            {
+                                                media.insert(&chat, &id, image);
+                                            }
                                             let (record, _) = build_record(
                                                 &chat,
                                                 outgoing,
@@ -318,6 +337,7 @@ pub(crate) async fn run_session(
             move |event, _client| {
                 let tx = delete_tx.clone();
                 let chats = delete_chats.clone();
+                let media = delete_media.clone();
                 async move {
                     enum Change {
                         Chat(String),
@@ -337,6 +357,12 @@ pub(crate) async fn run_session(
                         Change::Chat(chat) | Change::Messages(chat) => chat.clone(),
                         Change::Message(chat, _) => chat.clone(),
                     };
+                    // Drop the in-memory descriptors together with the rows.
+                    let chat_wide = matches!(&change, Change::Chat(_) | Change::Messages(_));
+                    let removed_id = match &change {
+                        Change::Message(_, id) => Some(id.clone()),
+                        _ => None,
+                    };
                     let chats = chats.clone();
                     let applied = tokio::task::spawn_blocking(move || -> Result<()> {
                         match change {
@@ -349,7 +375,13 @@ pub(crate) async fn run_session(
                     })
                     .await;
                     match applied {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => {
+                            if chat_wide {
+                                media.remove_chat(&chat);
+                            } else if let Some(id) = &removed_id {
+                                media.remove_message(&chat, id);
+                            }
+                        }
                         Ok(Err(err)) => {
                             let _ = tx.try_send(UiEvent::Status(format!(
                                 "Delete could not be applied: {err}"
@@ -367,6 +399,7 @@ pub(crate) async fn run_session(
         .on_message(move |ctx| {
             let tx = message_tx.clone();
             let chats = message_chats.clone();
+            let media = message_media.clone();
             async move {
                 let chat_jid = ctx.info.source.chat.clone();
                 let chat = chat_jid.to_string();
@@ -392,6 +425,16 @@ pub(crate) async fn run_session(
                 };
                 match classify(&ctx.message, ctx.ephemeral_expiration) {
                     Inbound::Content(content) => {
+                        if content.kind == MessageKind::Image
+                            && let Some(image) = ctx
+                                .message
+                                .get_base_message()
+                                .image_message
+                                .as_option()
+                                .cloned()
+                        {
+                            media.insert(&chat, &id, image);
+                        }
                         let (record, preview) = build_record(
                             &chat,
                             outgoing,
@@ -423,10 +466,11 @@ pub(crate) async fn run_session(
                         // The durability hook already applied this in the same
                         // transaction as the batch; repeating it is idempotent
                         // and covers the event-only path.
-                        if !target_id.is_empty()
-                            && let Err(err) = chats.delete_message(&chat, &target_id)
-                        {
-                            eprintln!("revoke could not be applied: {err}");
+                        if !target_id.is_empty() {
+                            media.remove_message(&chat, &target_id);
+                            if let Err(err) = chats.delete_message(&chat, &target_id) {
+                                eprintln!("revoke could not be applied: {err}");
+                            }
                         }
                         let _ = tx.try_send(message_event(chat, true));
                     }
@@ -448,6 +492,9 @@ pub(crate) async fn run_session(
     eprintln!("session built; inbound durability hook active");
     let mut handle = bot.spawn();
     tokio::pin!(stop);
+    // One image download at a time. A newer request or a chat cancel aborts it,
+    // so switching chats never leaves an unbounded background job behind.
+    let mut inflight: Option<((String, String), tokio::task::AbortHandle)> = None;
     loop {
         tokio::select! {
             _ = &mut stop => { let _ = handle.shutdown().await; break; }
@@ -563,6 +610,74 @@ pub(crate) async fn run_session(
                 // be saturated by low-priority chat or history events.
                 results.try_send(SendOutcome { chat, result })
                     .map_err(|err| anyhow::anyhow!("send result could not reach UI: {err}"))?;
+            }
+            Some(request) = media_requests.recv() => {
+                match request {
+                    MediaRequest::Cancel { chat } => {
+                        let matches = inflight
+                            .as_ref()
+                            .is_some_and(|((inflight_chat, _), _)| *inflight_chat == chat);
+                        if matches && let Some((_, handle)) = inflight.take() {
+                            handle.abort();
+                        }
+                    }
+                    MediaRequest::Load { chat, id } => {
+                        // Newest preview wins: never run two downloads at once.
+                        if let Some((previous, handle)) = inflight.take() {
+                            handle.abort();
+                            let _ = tx.try_send(UiEvent::MediaFailed {
+                                chat: previous.0,
+                                id: previous.1,
+                                reason: "cancelled".to_owned(),
+                                retryable: true,
+                            });
+                        }
+                        let client = client_rx.borrow().clone();
+                        let Some(client) = client else {
+                            let _ = tx.try_send(UiEvent::MediaFailed {
+                                chat,
+                                id,
+                                reason: "Not connected".to_owned(),
+                                retryable: true,
+                            });
+                            continue;
+                        };
+                        let Some(image) = media.get(&chat, &id) else {
+                            let _ = tx.try_send(UiEvent::MediaFailed {
+                                chat,
+                                id,
+                                reason: "Image not available in this session (received before restart or not synced)".to_owned(),
+                                retryable: false,
+                            });
+                            continue;
+                        };
+                        let result_tx = tx.clone();
+                        let task_chat = chat.clone();
+                        let task_id = id.clone();
+                        let task = tokio::spawn(async move {
+                            match load_image(client, image).await {
+                                Ok(image) => {
+                                    let _ = result_tx.try_send(UiEvent::MediaReady {
+                                        chat,
+                                        id,
+                                        width: image.width,
+                                        height: image.height,
+                                        rgba: image.rgba,
+                                    });
+                                }
+                                Err((reason, retryable)) => {
+                                    let _ = result_tx.try_send(UiEvent::MediaFailed {
+                                        chat,
+                                        id,
+                                        reason,
+                                        retryable,
+                                    });
+                                }
+                            }
+                        });
+                        inflight = Some(((task_chat, task_id), task.abort_handle()));
+                    }
+                }
             }
         }
     }
