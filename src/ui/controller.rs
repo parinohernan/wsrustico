@@ -204,6 +204,23 @@ pub(crate) fn drain(
                     show_message(ui, service, chats, rows, previews, chat);
                 }
             }
+            UiEvent::MediaSaved { path, bytes, .. } => {
+                ui.set_save_pending(false);
+                ui.set_save_open(false);
+                ui.set_save_status("".into());
+                ui.set_status(format!("Saved image to {path} ({bytes} bytes)").into());
+            }
+            UiEvent::MediaSaveFailed { reason, .. } => {
+                ui.set_save_pending(false);
+                ui.set_save_status(
+                    if reason == "cancelled" {
+                        "Save cancelled".to_owned()
+                    } else {
+                        reason
+                    }
+                    .into(),
+                );
+            }
             UiEvent::Incoming { chat, preview } => {
                 dirty = true;
                 let selected = ui.get_selected_chat() == chat;

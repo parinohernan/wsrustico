@@ -144,6 +144,16 @@ Export of ordinary content is allowed only through a separate, explicit command:
 - **Never** includes restricted content, credentials, media keys or raw SDK
   objects.
 
+**Current implementation (desktop owner, image only):** the viewer's
+**Save original…** panel shows an editable absolute destination; pressing Save is
+the per-invocation consent. The folder must be owned by the current user and not
+group/other writable, the file must not exist or be a symlink, and the bytes are
+written `O_EXCL` `0600` and `fsync`ed. One append-only line in
+`whatsapp-desktop-session/audit.log` records timestamp, action, hashed chat JID,
+hashed message id, byte count, destination and result before success is
+reported; a missing audit log refuses the export. Bulk, unattended and non-image
+export remain unimplemented.
+
 Bulk and unattended export are out of scope for the initial release.
 
 ## Threat model

@@ -39,10 +39,12 @@ permanent inbox.
   chats; a successful send API response does not confirm remote delivery.
 - Image messages render as a metadata card. An explicit click downloads one
   image under fixed limits (10 MiB wire/plaintext, 30 s, 4096 px decode, 1600 px
-  preview, one download at a time) and keeps it in memory only. Audio, video,
-  documents and stickers remain metadata cards. Images received before a restart
-  cannot be re-downloaded because keys are not stored. See
-  [docs/media.md](docs/media.md).
+  preview, one download at a time) and keeps it in memory only. Clicking a loaded
+  image opens a full-window viewer; **Save original…** writes the original bytes
+  to an editable absolute path with explicit consent and appends an audit line to
+  `whatsapp-desktop-session/audit.log` (no keys or URLs). Audio, video, documents
+  and stickers remain metadata cards. Images received before a restart cannot be
+  re-downloaded because keys are not stored. See [docs/media.md](docs/media.md).
 - The in-memory view holds at most 5,000 chats, 100 messages per chat, and 2,048
   characters per text. The bounded event queue may drop events under load.
   This is not a complete inbox.

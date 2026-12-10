@@ -114,6 +114,7 @@ pub(crate) fn message_row(entry: &ChatEntry, chat: &str, previews: &PreviewCache
         meta: format_meta(entry).into(),
         chat: chat.into(),
         id: entry.id.clone().into(),
+        mimetype: entry.mimetype.clone().unwrap_or_default().into(),
         preview,
         preview_state: preview_state.into(),
         preview_hint: preview_hint.into(),

@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
+    VecModel,
 };
+use wsrustico::application::service::media::extension_for;
 use wsrustico::application::service::{MediaRequest, Service};
 
 use ui::alerts::AlertState;
@@ -133,7 +135,15 @@ fn main() -> Result<()> {
             // A loaded preview opens the full-window viewer instead of
             // re-requesting bytes.
             if let Some(PreviewState::Ready(image)) = media_previews.peek(&chat, &id) {
+                let mimetype = media_rows
+                    .iter()
+                    .find(|row| row.chat == chat && row.id == id)
+                    .map(|row| row.mimetype.to_string())
+                    .unwrap_or_default();
                 ui.set_preview_title(media_service.label_for(&chat).into());
+                ui.set_preview_chat(chat.clone());
+                ui.set_preview_id(id.clone());
+                ui.set_preview_mimetype(mimetype.into());
                 ui.set_preview_image(image);
                 ui.set_preview_open(true);
                 return;
@@ -156,8 +166,60 @@ fn main() -> Result<()> {
     ui.on_preview_close(move || {
         if let Some(ui) = close_ui.upgrade() {
             ui.set_preview_open(false);
+            ui.set_save_open(false);
+            ui.set_save_status("".into());
             ui.set_preview_image(Image::default());
             ui.set_preview_title("".into());
+        }
+    });
+    let save_ui = ui.as_weak();
+    ui.on_save_open_requested(move || {
+        if let Some(ui) = save_ui.upgrade() {
+            let path = default_save_path(
+                &ui.get_preview_chat(),
+                &ui.get_preview_id(),
+                &ui.get_preview_mimetype(),
+            );
+            ui.set_save_path(path.into());
+            ui.set_save_status("".into());
+            ui.set_save_pending(false);
+            ui.set_save_open(true);
+        }
+    });
+    let confirm_ui = ui.as_weak();
+    let confirm_media = media_tx.clone();
+    ui.on_save_confirm(move || {
+        if let Some(ui) = confirm_ui.upgrade() {
+            if ui.get_save_pending() {
+                return;
+            }
+            let path = ui.get_save_path().to_string();
+            if path.trim().is_empty() {
+                ui.set_save_status("Choose a destination first".into());
+                return;
+            }
+            let request = MediaRequest::Save {
+                chat: ui.get_preview_chat().to_string(),
+                id: ui.get_preview_id().to_string(),
+                path: path.clone(),
+            };
+            match confirm_media.try_send(request) {
+                Ok(()) => {
+                    ui.set_save_pending(true);
+                    ui.set_save_status("Saving…".into());
+                }
+                Err(err) => {
+                    ui.set_save_pending(false);
+                    ui.set_save_status(format!("Save queue unavailable: {err}").into());
+                }
+            }
+        }
+    });
+    let cancel_ui = ui.as_weak();
+    ui.on_save_cancel(move || {
+        if let Some(ui) = cancel_ui.upgrade() {
+            ui.set_save_open(false);
+            ui.set_save_status("".into());
         }
     });
     let (rx, results_rx, stop_tx, worker) = service.into_parts();
@@ -212,4 +274,36 @@ fn main() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("desktop worker panicked"))??;
     ui_result.context("run Slint window")
+}
+
+/// Default export destination: a per-user folder under `~/Pictures`, with a
+/// filename derived only from the chat local part and message id.
+fn default_save_path(chat: &str, id: &str, mimetype: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    let mut chat_part = sanitize_file_part(chat.split('@').next().unwrap_or(chat));
+    chat_part.truncate(40);
+    let mut id_part = sanitize_file_part(id);
+    id_part.truncate(24);
+    format!(
+        "{home}/Pictures/wsrustico/{chat_part}-{id_part}.{}",
+        extension_for(mimetype)
+    )
+}
+
+fn sanitize_file_part(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "image".to_owned()
+    } else {
+        cleaned
+    }
 }

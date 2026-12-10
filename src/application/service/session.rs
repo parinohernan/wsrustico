@@ -10,7 +10,7 @@ use crate::application::index::{MessageKind, Source};
 use crate::application::service::inbound::{
     DurabilityHook, Inbound, build_record, classify, message_event,
 };
-use crate::application::service::media::{MediaCache, load_image};
+use crate::application::service::media::{MediaCache, load_image, save_image};
 use crate::application::service::{
     ChatService, MediaRequest, SendOutcome, SessionRequests, UiEvent, now_secs,
 };
@@ -136,6 +136,40 @@ async fn enrich_names(client: Arc<Client>, chats: ChatService, tx: SyncSender<Ui
         let _ = tx.try_send(UiEvent::Status(
             "Some group names could not be loaded; phone numbers are shown.".into(),
         ));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InflightKind {
+    Load,
+    Save,
+}
+
+/// Abort the current network task and report it as cancelled to the UI, using
+/// the event that matches what the task was doing.
+fn abort_inflight(
+    inflight: &mut Option<(InflightKind, (String, String), tokio::task::AbortHandle)>,
+    tx: &SyncSender<UiEvent>,
+) {
+    if let Some((kind, (chat, id), handle)) = inflight.take() {
+        handle.abort();
+        match kind {
+            InflightKind::Load => {
+                let _ = tx.try_send(UiEvent::MediaFailed {
+                    chat,
+                    id,
+                    reason: "cancelled".to_owned(),
+                    retryable: true,
+                });
+            }
+            InflightKind::Save => {
+                let _ = tx.try_send(UiEvent::MediaSaveFailed {
+                    chat,
+                    id,
+                    reason: "cancelled".to_owned(),
+                });
+            }
+        }
     }
 }
 
@@ -492,9 +526,9 @@ pub(crate) async fn run_session(
     eprintln!("session built; inbound durability hook active");
     let mut handle = bot.spawn();
     tokio::pin!(stop);
-    // One image download at a time. A newer request or a chat cancel aborts it,
-    // so switching chats never leaves an unbounded background job behind.
-    let mut inflight: Option<((String, String), tokio::task::AbortHandle)> = None;
+    // One network operation at a time. A newer request or a chat cancel aborts
+    // it, so switching chats never leaves an unbounded background job behind.
+    let mut inflight: Option<(InflightKind, (String, String), tokio::task::AbortHandle)> = None;
     loop {
         tokio::select! {
             _ = &mut stop => { let _ = handle.shutdown().await; break; }
@@ -616,22 +650,14 @@ pub(crate) async fn run_session(
                     MediaRequest::Cancel { chat } => {
                         let matches = inflight
                             .as_ref()
-                            .is_some_and(|((inflight_chat, _), _)| *inflight_chat == chat);
-                        if matches && let Some((_, handle)) = inflight.take() {
+                            .is_some_and(|(_, (inflight_chat, _), _)| *inflight_chat == chat);
+                        if matches && let Some((_, _, handle)) = inflight.take() {
                             handle.abort();
                         }
                     }
                     MediaRequest::Load { chat, id } => {
                         // Newest preview wins: never run two downloads at once.
-                        if let Some((previous, handle)) = inflight.take() {
-                            handle.abort();
-                            let _ = tx.try_send(UiEvent::MediaFailed {
-                                chat: previous.0,
-                                id: previous.1,
-                                reason: "cancelled".to_owned(),
-                                retryable: true,
-                            });
-                        }
+                        abort_inflight(&mut inflight, &tx);
                         let client = client_rx.borrow().clone();
                         let Some(client) = client else {
                             let _ = tx.try_send(UiEvent::MediaFailed {
@@ -675,7 +701,61 @@ pub(crate) async fn run_session(
                                 }
                             }
                         });
-                        inflight = Some(((task_chat, task_id), task.abort_handle()));
+                        inflight = Some((
+                            InflightKind::Load,
+                            (task_chat, task_id),
+                            task.abort_handle(),
+                        ));
+                    }
+                    MediaRequest::Save { chat, id, path } => {
+                        // The explicit export is also one network operation; it
+                        // supersedes any preview download in flight.
+                        abort_inflight(&mut inflight, &tx);
+                        let client = client_rx.borrow().clone();
+                        let Some(client) = client else {
+                            let _ = tx.try_send(UiEvent::MediaSaveFailed {
+                                chat,
+                                id,
+                                reason: "Not connected".to_owned(),
+                            });
+                            continue;
+                        };
+                        let Some(image) = media.get(&chat, &id) else {
+                            let _ = tx.try_send(UiEvent::MediaSaveFailed {
+                                chat,
+                                id,
+                                reason: "Image not available in this session (received before restart or not synced)".to_owned(),
+                            });
+                            continue;
+                        };
+                        let result_tx = tx.clone();
+                        let task_chat = chat.clone();
+                        let task_id = id.clone();
+                        let task = tokio::spawn(async move {
+                            let destination = std::path::PathBuf::from(&path);
+                            match save_image(client, image, destination, &chat, &id).await {
+                                Ok(bytes) => {
+                                    let _ = result_tx.try_send(UiEvent::MediaSaved {
+                                        chat,
+                                        id,
+                                        path,
+                                        bytes,
+                                    });
+                                }
+                                Err((reason, _retryable)) => {
+                                    let _ = result_tx.try_send(UiEvent::MediaSaveFailed {
+                                        chat,
+                                        id,
+                                        reason,
+                                    });
+                                }
+                            }
+                        });
+                        inflight = Some((
+                            InflightKind::Save,
+                            (task_chat, task_id),
+                            task.abort_handle(),
+                        ));
                     }
                 }
             }

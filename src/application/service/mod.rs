@@ -58,14 +58,40 @@ pub enum UiEvent {
         reason: String,
         retryable: bool,
     },
+    /// The explicit export finished. `path` is the owner-chosen destination and
+    /// `bytes` the written size; no key or URL is included.
+    MediaSaved {
+        chat: String,
+        id: String,
+        path: String,
+        bytes: u64,
+    },
+    /// An explicit export failed. The reason is safe to show: no URL or key.
+    MediaSaveFailed {
+        chat: String,
+        id: String,
+        reason: String,
+    },
     Connected,
 }
 
-/// Image requests handled by the session loop. One download runs at a time:
-/// a new `Load` or a matching `Cancel` aborts the previous one.
+/// Image requests handled by the session loop. One network operation runs at a
+/// time: a new `Load`, `Save` or matching `Cancel` aborts the previous one.
 pub enum MediaRequest {
-    Load { chat: String, id: String },
-    Cancel { chat: String },
+    Load {
+        chat: String,
+        id: String,
+    },
+    /// Write the original bytes to an owner-chosen absolute path. The UI has
+    /// already obtained explicit consent and shown that destination.
+    Save {
+        chat: String,
+        id: String,
+        path: String,
+    },
+    Cancel {
+        chat: String,
+    },
 }
 
 pub struct SendCommand {

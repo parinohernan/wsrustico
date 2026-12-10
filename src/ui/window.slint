@@ -9,6 +9,7 @@ export struct ChatMessage {
     meta: string,
     chat: string,
     id: string,
+    mimetype: string,
     preview: image,
     preview-state: string,
     preview-hint: string,
@@ -37,11 +38,21 @@ export component DesktopWindow inherits Window {
     in-out property <bool> preview-open;
     in-out property <image> preview-image;
     in-out property <string> preview-title;
+    in-out property <string> preview-chat;
+    in-out property <string> preview-id;
+    in-out property <string> preview-mimetype;
+    in-out property <bool> save-open;
+    in-out property <string> save-path;
+    in-out property <string> save-status;
+    in-out property <bool> save-pending;
     callback select-chat(string);
     callback send-clicked();
     callback open-chat-clicked();
     callback media-clicked(string, string);
     callback preview-close();
+    callback save-open-requested();
+    callback save-confirm();
+    callback save-cancel();
 
     VerticalBox {
         x: 0;
@@ -257,12 +268,78 @@ export component DesktopWindow inherits Window {
             height: parent.height - 100px;
             image-fit: contain;
         }
-        Button {
-            x: (parent.width - 100px) / 2;
+        HorizontalBox {
+            x: (parent.width - 240px) / 2;
             y: parent.height - 48px;
-            width: 100px;
-            text: "Close";
-            clicked => { preview-close(); }
+            width: 240px;
+            spacing: 8px;
+            Button {
+                text: "Save original…";
+                clicked => { save-open-requested(); }
+            }
+            Button {
+                text: "Close";
+                clicked => { preview-close(); }
+            }
+        }
+    }
+
+    if save-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #0b0f12;
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+        }
+        Text {
+            x: 24px;
+            y: 20px;
+            width: parent.width - 48px;
+            text: "Save original image";
+            color: #f1f5f7;
+            font-size: 16px;
+        }
+        Text {
+            x: 24px;
+            y: 52px;
+            width: parent.width - 48px;
+            height: 60px;
+            text: "Writes the downloaded original bytes to this destination. An audit entry is recorded. Media keys and URLs are never written.";
+            color: #c9d6dc;
+            wrap: word-wrap;
+        }
+        LineEdit {
+            x: 24px;
+            y: parent.height - 120px;
+            width: parent.width - 48px;
+            text <=> save-path;
+        }
+        Text {
+            x: 24px;
+            y: parent.height - 88px;
+            width: parent.width - 48px;
+            text: save-status;
+            color: save-pending ? #c9d6dc : #f87171;
+            wrap: word-wrap;
+        }
+        HorizontalBox {
+            x: (parent.width - 220px) / 2;
+            y: parent.height - 52px;
+            width: 220px;
+            spacing: 8px;
+            Button {
+                text: save-pending ? "Saving…" : "Save";
+                enabled: !save-pending && save-path != "";
+                clicked => { save-confirm(); }
+            }
+            Button {
+                text: "Cancel";
+                enabled: !save-pending;
+                clicked => { save-cancel(); }
+            }
         }
     }
 }

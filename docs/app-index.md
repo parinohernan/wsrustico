@@ -198,10 +198,13 @@ preview, media or export path for it.
   mimetype, byte length, image/video dimensions) are indexed. Media bytes,
   keys, direct paths, URLs and hashes are not stored. Image previews are
   metadata cards until an explicit click starts one bounded, in-memory download
-  ([media.md](media.md)); there is no thumbnail auto-fetch and no disk cache.
-  Images received before a restart cannot be re-fetched because their keys are
-  not persisted; the card says so. Audio/video/document playback is not
-  implemented.
+  ([media.md](media.md)); there is no thumbnail auto-fetch and no preview disk
+  cache. A loaded image can be exported explicitly from the viewer: the original
+  bytes go to an owner-chosen absolute path (`0600`, no overwrite) and one
+  hashed audit line is appended to `whatsapp-desktop-session/audit.log`. Media
+  keys and URLs are never written. Images received before a restart cannot be
+  re-fetched because their keys are not persisted; the card says so.
+  Audio/video/document playback is not implemented.
 - **Deletion/revoke:** wired to the SDK (see *Deletion and restricted content*).
   `delete_message`, `clear_messages` and `delete_chat` are the primitives;
   revokes and delete events are applied before the relevant ACK. History-sync
