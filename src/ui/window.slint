@@ -17,6 +17,34 @@ export struct ChatMessage {
 }
 export struct ChatRow { jid: string, label: string, unread: bool }
 
+component OverlayButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: true;
+    in property <color> tint: #25d366;
+    in property <color> ink: #07110c;
+    callback activated();
+    height: 40px;
+    border-radius: 8px;
+    background: active ? tint : #2a3942;
+    Text {
+        text: label;
+        color: active ? ink : #8696a0;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width - 16px;
+        height: parent.height;
+        overflow: elide;
+    }
+    TouchArea {
+        enabled: active;
+        width: parent.width;
+        height: parent.height;
+        clicked => { activated(); }
+    }
+}
+
 export component DesktopWindow inherits Window {
     title: "wsrustico";
     width: 740px;
@@ -265,21 +293,23 @@ export component DesktopWindow inherits Window {
             x: 8px;
             y: 44px;
             width: parent.width - 16px;
-            height: parent.height - 100px;
+            height: parent.height - 164px;
             image-fit: contain;
         }
-        HorizontalBox {
-            x: (parent.width - 240px) / 2;
-            y: parent.height - 48px;
-            width: 240px;
+        VerticalBox {
+            x: 16px;
+            y: parent.height - 104px;
+            width: parent.width - 32px;
             spacing: 8px;
-            Button {
-                text: "Save original…";
-                clicked => { save-open-requested(); }
+            OverlayButton {
+                label: "Save original…";
+                activated => { save-open-requested(); }
             }
-            Button {
-                text: "Close";
-                clicked => { preview-close(); }
+            OverlayButton {
+                label: "Close";
+                tint: #2a3942;
+                ink: #f1f5f7;
+                activated => { preview-close(); }
             }
         }
     }
@@ -313,32 +343,35 @@ export component DesktopWindow inherits Window {
         }
         LineEdit {
             x: 24px;
-            y: parent.height - 120px;
+            y: parent.height - 196px;
             width: parent.width - 48px;
             text <=> save-path;
         }
         Text {
             x: 24px;
-            y: parent.height - 88px;
+            y: parent.height - 152px;
             width: parent.width - 48px;
+            height: 40px;
             text: save-status;
             color: save-pending ? #c9d6dc : #f87171;
             wrap: word-wrap;
         }
-        HorizontalBox {
-            x: (parent.width - 220px) / 2;
-            y: parent.height - 52px;
-            width: 220px;
+        VerticalBox {
+            x: 24px;
+            y: parent.height - 104px;
+            width: parent.width - 48px;
             spacing: 8px;
-            Button {
-                text: save-pending ? "Saving…" : "Save";
-                enabled: !save-pending && save-path != "";
-                clicked => { save-confirm(); }
+            OverlayButton {
+                label: save-pending ? "Saving…" : "Save original";
+                active: !save-pending && save-path != "";
+                activated => { save-confirm(); }
             }
-            Button {
-                text: "Cancel";
-                enabled: !save-pending;
-                clicked => { save-cancel(); }
+            OverlayButton {
+                label: "Cancel";
+                tint: #2a3942;
+                ink: #f1f5f7;
+                active: !save-pending;
+                activated => { save-cancel(); }
             }
         }
     }
