@@ -124,10 +124,11 @@ bulk export.
 5. One audit line is appended to `whatsapp-desktop-session/audit.log` (`0600`,
    append-only) **before** the UI reports success: timestamp, action, FNV-1a hash
    of the chat JID, FNV-1a hash of the message id, byte count, destination and
-   `result=written|failed`. If the audit log cannot be opened, the export is
-   refused so nothing is written unlogged. If the audit write fails after the
-   file exists, the error names the destination; that file is never silently
-   unlogged.
+   `result=written|failed`. The destination is recorded verbatim because it is
+   the audit subject; the chat and message identifiers are hashed. If the audit
+   log cannot be opened, the export is refused so nothing is written unlogged. If
+   the audit write fails after the file exists, the error names the destination;
+   that file is never silently unlogged.
 
 Overwrites are refused on purpose: replacing an existing file would destroy data
 without a separate confirmation. Choose a new name instead.
@@ -147,12 +148,14 @@ Automated, fixture-driven coverage:
 - Export writes mode `0600` and refuses to overwrite; audit lines are
   append-only, hash the identifiers and never contain the raw JID or message id.
 
-**Confirmed by the owner on a real Linux account (2026-12-10):** image cards
-download and the full-window viewer displays them at window size.
+**Verified end to end by the owner on a real Linux account (2026-12-10):**
+image download, the full-window viewer, and **Save original…**. Observed on the
+default destination: the folder was created `0700`, the file is a valid
+720×1600 baseline JPEG of 310,257 bytes with mode `0600`, and
+`whatsapp-desktop-session/audit.log` has exactly one matching line with
+`bytes=310257` and `result=written`.
 
-**Still unverified:** the export path (**Save original…**) has not been exercised
-end to end in this workspace: no `whatsapp-desktop-session/audit.log` and no
-destination file exist yet. Accessibility of the card, viewer and save panel
-(screen reader, focus, zoom), the SDK's wire/plaintext rejection of an over-limit
-payload, and the 30 s timeout under a slow link also remain **manually
-unverified**. Do not claim those as proven.
+**Still unverified:** accessibility of the card, viewer and save panel (screen
+reader, focus, zoom) per `gui_plan.md` G2/G4; the SDK's wire/plaintext rejection
+of an over-limit payload; and the 30 s timeout under a slow link. Do not claim
+those as proven.
