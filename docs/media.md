@@ -147,18 +147,12 @@ Automated, fixture-driven coverage:
 - Export writes mode `0600` and refuses to overwrite; audit lines are
   append-only, hash the identifiers and never contain the raw JID or message id.
 
-**Not yet verified:** a real image download or export from an approved test
-account on Linux. The account is not available in this environment, so the
-end-to-end network path, the actual wire/plaintext enforcement by the SDK, the
-30 s timeout under a slow link, and accessibility of the card, viewer and save
-panel (screen reader, focus, zoom) remain **manually unverified**. Do not claim
-those as proven until audited against a real account per `gui_plan.md` G4.
+**Confirmed by the owner on a real Linux account (2026-12-10):** image cards
+download and the full-window viewer displays them at window size.
 
-## Not implemented: save original to disk
-
-Saving the original-resolution file is an **export**, not a preview. Per
-[policy.md](policy.md#export) it requires explicit per-invocation consent, a
-declared destination, destination ownership/permission checks and an audit
-record, and it would raise the memory/decode ceiling while adding a media cache
-that currently does not exist. The viewer above deliberately stays in memory;
-original-file export is a separate, policy-gated unit.
+**Still unverified:** the export path (**Save original…**) has not been exercised
+end to end in this workspace: no `whatsapp-desktop-session/audit.log` and no
+destination file exist yet. Accessibility of the card, viewer and save panel
+(screen reader, focus, zoom), the SDK's wire/plaintext rejection of an over-limit
+payload, and the 30 s timeout under a slow link also remain **manually
+unverified**. Do not claim those as proven.
