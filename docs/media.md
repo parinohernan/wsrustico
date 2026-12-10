@@ -22,6 +22,9 @@ The flow is:
 4. The session downloads with explicit limits, decodes off the runtime thread,
    downscales, and returns a bounded RGBA buffer as `UiEvent::MediaReady`.
 5. The UI builds a Slint `Image` and swaps the card for the preview.
+6. Clicking a loaded preview opens a full-window, in-memory viewer. It shows the
+   same bounded 1600 px buffer at window size; it does not re-download. Close or
+   a backdrop click dismisses it.
 
 ## Ceilings
 
@@ -102,6 +105,15 @@ Automated, fixture-driven coverage:
 **Not yet verified:** a real image download from an approved test account on
 Linux. The account is not available in this environment, so the end-to-end
 network path, the actual wire/plaintext enforcement by the SDK, the 30 s timeout
-under a slow link, and accessibility of the card/preview (screen reader, focus,
-zoom) remain **manually unverified**. Do not claim those as proven until audited
-against a real account per `gui_plan.md` G4.
+under a slow link, and accessibility of the card and full-window viewer (screen
+reader, focus, zoom) remain **manually unverified**. Do not claim those as proven
+until audited against a real account per `gui_plan.md` G4.
+
+## Not implemented: save original to disk
+
+Saving the original-resolution file is an **export**, not a preview. Per
+[policy.md](policy.md#export) it requires explicit per-invocation consent, a
+declared destination, destination ownership/permission checks and an audit
+record, and it would raise the memory/decode ceiling while adding a media cache
+that currently does not exist. The viewer above deliberately stays in memory;
+original-file export is a separate, policy-gated unit.

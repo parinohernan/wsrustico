@@ -34,12 +34,20 @@ export component DesktopWindow inherits Window {
     in-out property <bool> send-pending;
     in-out property <bool> connected;
     in-out property <string> new-chat-phone;
+    in-out property <bool> preview-open;
+    in-out property <image> preview-image;
+    in-out property <string> preview-title;
     callback select-chat(string);
     callback send-clicked();
     callback open-chat-clicked();
     callback media-clicked(string, string);
+    callback preview-close();
 
     VerticalBox {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
         padding: 16px;
         spacing: 12px;
         Text {
@@ -144,11 +152,20 @@ export component DesktopWindow inherits Window {
                                 y: 4px;
                                 width: parent.width - 16px;
                                 spacing: message.kind == "text" ? 2px : 3px;
-                                if message.kind == "image" && message.preview-state == "ready" : Image {
-                                    source: message.preview;
+                                if message.kind == "image" && message.preview-state == "ready" : Rectangle {
                                     width: parent.width;
                                     height: 220px;
-                                    image-fit: contain;
+                                    Image {
+                                        source: message.preview;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        image-fit: contain;
+                                    }
+                                    TouchArea {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        clicked => { media-clicked(message.chat, message.id); }
+                                    }
                                 }
                                 if !(message.kind == "image" && message.preview-state == "ready") : Text {
                                     text: message.body;
@@ -210,6 +227,42 @@ export component DesktopWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    if preview-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #0b0f12;
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { preview-close(); }
+        }
+        Text {
+            x: 16px;
+            y: 12px;
+            width: parent.width - 32px;
+            text: preview-title;
+            color: #f1f5f7;
+            overflow: elide;
+        }
+        Image {
+            source: preview-image;
+            x: 8px;
+            y: 44px;
+            width: parent.width - 16px;
+            height: parent.height - 100px;
+            image-fit: contain;
+        }
+        Button {
+            x: (parent.width - 100px) / 2;
+            y: parent.height - 48px;
+            width: 100px;
+            text: "Close";
+            clicked => { preview-close(); }
         }
     }
 }

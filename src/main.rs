@@ -13,7 +13,7 @@ use ui::alerts::AlertState;
 use ui::controller::{
     MediaRequestOutcome, drain, request_history, request_media, select_chat, show_message,
 };
-use ui::media::PreviewCache;
+use ui::media::{PreviewCache, PreviewState};
 use ui::model::reload_chats;
 use ui::{ChatMessage, ChatRow, DesktopWindow};
 
@@ -130,6 +130,14 @@ fn main() -> Result<()> {
     let media_requests = media_tx.clone();
     ui.on_media_clicked(move |chat, id| {
         if let Some(ui) = media_ui.upgrade() {
+            // A loaded preview opens the full-window viewer instead of
+            // re-requesting bytes.
+            if let Some(PreviewState::Ready(image)) = media_previews.peek(&chat, &id) {
+                ui.set_preview_title(media_service.label_for(&chat).into());
+                ui.set_preview_image(image);
+                ui.set_preview_open(true);
+                return;
+            }
             match request_media(&ui, &media_requests, &media_previews, &chat, &id) {
                 MediaRequestOutcome::Queued => show_message(
                     &ui,
@@ -142,6 +150,14 @@ fn main() -> Result<()> {
                 MediaRequestOutcome::Rejected(message) => ui.set_status(message.into()),
                 MediaRequestOutcome::Ignored => {}
             }
+        }
+    });
+    let close_ui = ui.as_weak();
+    ui.on_preview_close(move || {
+        if let Some(ui) = close_ui.upgrade() {
+            ui.set_preview_open(false);
+            ui.set_preview_image(Image::default());
+            ui.set_preview_title("".into());
         }
     });
     let (rx, results_rx, stop_tx, worker) = service.into_parts();
